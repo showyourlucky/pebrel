@@ -275,6 +275,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             options.config_file.clone(),
             options.launched_at_login,
             terminal_options.hold,
+            options.restore_launch.restore_session,
         );
         return Ok(());
     }

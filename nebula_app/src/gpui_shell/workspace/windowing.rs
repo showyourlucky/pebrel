@@ -109,6 +109,10 @@ mod transfer_tests;
 /// 明确创建一个新终端或暂时保持空白，不能把同一份 session 重放多次。
 pub(crate) enum WorkspaceStartup {
     RestoreOrDefault,
+    /// `--restore-session`：先回放上次会话，再执行内部意图（把点名的目录或显式
+    /// shell 补成一个额外标签）。内部意图只会是 `NewTerminal` 或
+    /// `LaunchTerminal`，因此不会出现“恢复里再恢复”的二次回放。
+    RestoreThen(Box<WorkspaceStartup>),
     RestoreUpdate(crate::session::Session),
     NewTerminal { cwd: Option<PathBuf> },
     LaunchTerminal { cwd: Option<PathBuf>, launch: crate::session::LaunchSession, hold: bool },
@@ -375,7 +379,14 @@ fn open_workspace_window_with_visibility(
         .entries
         .iter()
         .any(|entry| entry.role == WindowRole::Regular && entry.workspace.upgrade().is_some());
-    startup_geometry::load_restore(runtime_window_id, &startup, role, has_regular_window, cx);
+    startup_geometry::load_restore(
+        runtime_window_id,
+        &startup,
+        role,
+        has_regular_window,
+        runtime.restore_session,
+        cx,
+    );
     let mut options =
         startup_geometry::options(cx, focus, role, runtime.sidebar_width, runtime_window_id);
     if start_hidden {

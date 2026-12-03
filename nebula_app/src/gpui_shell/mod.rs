@@ -93,6 +93,7 @@ pub fn run_shell(
     config_file: Option<std::path::PathBuf>,
     launched_at_login: bool,
     hold: bool,
+    restore_session: bool,
 ) {
     if crate::platform::CAPABILITIES.self_update_install {
         match crate::update_download::handoff::installation_in_progress() {
@@ -284,6 +285,7 @@ pub fn run_shell(
             shell_id,
             launched_at_login,
             hold,
+            restore_session,
         );
     });
     crate::tray::shutdown();
@@ -371,6 +373,7 @@ fn open_main_window(
     shell_id: Option<String>,
     launched_at_login: bool,
     hold: bool,
+    restore_session: bool,
 ) {
     workspace::windowing::initialize(cx, runtime_hub);
     workspace::windowing::open_initial_window(
@@ -382,6 +385,7 @@ fn open_main_window(
         shell_id,
         launched_at_login,
         hold,
+        restore_session,
     );
 }
 

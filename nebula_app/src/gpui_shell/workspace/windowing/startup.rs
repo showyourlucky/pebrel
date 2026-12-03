@@ -11,6 +11,7 @@ pub(crate) fn open_initial_window(
     shell_id: Option<String>,
     launched_at_login: bool,
     hold: bool,
+    restore_session: bool,
 ) {
     if !hold && let Some(sessions) = crate::update_download::handoff::restore_ticket() {
         if let Err(error) = open_update_windows(sessions, Some(ai_events), Some(shell_events), cx) {
@@ -21,6 +22,10 @@ pub(crate) fn open_initial_window(
             );
         }
     } else {
+        // `-e/--command` 是“必须跑这条命令”，不参与恢复叠加；`--shell <id>` 只是
+        // 换个 shell，仍然可以“恢复上次会话 + 再开点名 shell 的标签”。
+        let fresh_window = hold;
+        let explicit_command = initial_command.is_some();
         let startup = if shell_id.is_some() {
             match runtime_window_startup(initial_cwd, shell_id.as_deref()) {
                 Ok(startup) => startup,
@@ -30,8 +35,9 @@ pub(crate) fn open_initial_window(
                 },
             }
         } else {
-            initial_startup(initial_cwd, initial_command, hold)
+            initial_startup(initial_cwd, initial_command, fresh_window)
         };
+        let startup = with_restore(startup, fresh_window, explicit_command, restore_session);
         let startup = startup.with_hold(hold, cx);
         let start_hidden = initial_window_hidden(
             &startup,
@@ -95,6 +101,38 @@ pub(super) fn initial_startup(
     } else {
         WorkspaceStartup::RestoreOrDefault
     }
+}
+
+/// 把 CLI 的 `--restore-session` 叠加到首窗启动意图之上。
+///
+/// 只有显式传了这个参数的启动才改变“带目录就新开标签”的既有语义：先回放上次
+/// 会话，再由工作区执行后面的意图（把该目录或该 shell 补成一个额外标签），
+/// 右键菜单「在此打开」因此不再丢掉用户的目录，也不再牺牲上次的工作区。
+///
+/// `-e/--command` 是“必须跑这条命令”，`hold` 是“我要一个新窗口”，这些显式意图
+/// 都不被恢复覆盖；`--shell <id>` 属于可叠加项。
+pub(super) fn with_restore(
+    startup: WorkspaceStartup,
+    fresh_window: bool,
+    explicit_command: bool,
+    restore_session: bool,
+) -> WorkspaceStartup {
+    if !restore_session || fresh_window || explicit_command {
+        return startup;
+    }
+    // 包装只有一层：已经带恢复意图的启动不再叠加，避免同一份 session 被回放两次。
+    if matches!(startup, WorkspaceStartup::RestoreThen(_)) {
+        return startup;
+    }
+    // 没有额外意图时这就是普通启动：直接复用 `RestoreOrDefault` 的完整语义
+    //（含窗口几何回放与登录静默隐藏），不能再包一层，否则会二次回放。
+    if matches!(
+        startup,
+        WorkspaceStartup::NewTerminal { .. } | WorkspaceStartup::LaunchTerminal { .. }
+    ) {
+        return WorkspaceStartup::RestoreThen(Box::new(startup));
+    }
+    startup
 }
 
 impl WorkspaceStartup {
@@ -300,6 +338,7 @@ mod startup_tests {
                 None,
                 false,
                 terminal_options.hold,
+                false,
             );
             let workspace = cx.global::<WindowRegistry>().entries[0].workspace.upgrade().unwrap();
             let terminal = workspace.read(cx).tabs[0].focused_view().unwrap().clone();
@@ -423,6 +462,7 @@ mod startup_tests {
                 None,
                 false,
                 false,
+                false,
             );
             let workspace = cx.global::<WindowRegistry>().entries[0].workspace.upgrade().unwrap();
             workspace.read(cx).active_terminal_pane_id().unwrap()
@@ -514,5 +554,66 @@ mod startup_tests {
             initial_startup(None, None, true),
             WorkspaceStartup::NewTerminal { cwd: None }
         ));
+    }
+
+    #[test]
+    fn restore_session_flag_wraps_the_requested_startup_in_a_restore_step() {
+        // 右键菜单形状：带目录 + 显式恢复 → 回放上次会话，目录留作额外标签。
+        let directory = PathBuf::from("project");
+        let menu = initial_startup(Some(directory.clone()), None, false);
+        let wrapped = with_restore(menu, false, false, true);
+        match wrapped {
+            WorkspaceStartup::RestoreThen(inner) => assert!(matches!(
+                *inner,
+                WorkspaceStartup::NewTerminal { cwd: Some(cwd) } if cwd == directory
+            )),
+            _ => panic!("a directory launch with --restore-session must restore first"),
+        }
+        // 不带目录也生效：等价于普通启动 + 恢复，直接复用既有意图。
+        assert!(matches!(
+            with_restore(initial_startup(None, None, false), false, false, true),
+            WorkspaceStartup::RestoreOrDefault
+        ));
+        // 不带参数时行为与改动前完全一致。
+        assert!(matches!(
+            with_restore(initial_startup(Some(directory.clone()), None, false), false, false, false),
+            WorkspaceStartup::NewTerminal { .. }
+        ));
+        // 显式新窗意图（--hold）不被恢复覆盖。
+        assert!(matches!(
+            with_restore(initial_startup(Some(directory.clone()), None, true), true, false, true),
+            WorkspaceStartup::NewTerminal { .. }
+        ));
+        // `-e/--command` 仍然优先：用户点名要跑的命令必须跑。
+        let program = crate::config::ui_config::Program::Just("cmd.exe".into());
+        assert!(matches!(
+            with_restore(initial_startup(None, Some(program), false), false, true, true),
+            WorkspaceStartup::LaunchTerminal { .. }
+        ));
+        // `--shell <id>` 不是 `-e`：clap 保证两者互斥（见 cli 里的组合测试），所以
+        // `--shell` 启动拿到的 `LaunchTerminal` 一定带 explicit_command=false，能叠加恢复。
+        assert!(matches!(
+            with_restore(
+                WorkspaceStartup::LaunchTerminal {
+                    cwd: Some(directory),
+                    launch: crate::session::LaunchSession::Default,
+                    hold: false,
+                },
+                false,
+                false,
+                true
+            ),
+            WorkspaceStartup::RestoreThen(_)
+        ));
+        // 包装只有一层：带恢复意图的启动再叠一次必须原样返回，否则同一份 session
+        // 会被回放两次（重复标签与重复 PTY）。
+        let once = with_restore(WorkspaceStartup::NewTerminal { cwd: None }, false, false, true);
+        let twice = with_restore(once, false, false, true);
+        match twice {
+            WorkspaceStartup::RestoreThen(inner) => {
+                assert!(!matches!(*inner, WorkspaceStartup::RestoreThen(_)));
+            },
+            _ => panic!("第一次的恢复包装必须原样保留"),
+        }
     }
 }

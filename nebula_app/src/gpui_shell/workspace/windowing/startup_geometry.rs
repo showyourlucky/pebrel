@@ -93,6 +93,7 @@ pub(super) fn load_restore(
     startup: &WorkspaceStartup,
     role: WindowRole,
     has_regular_window: bool,
+    restore_session: bool,
     cx: &mut App,
 ) {
     if role != WindowRole::Regular {
@@ -100,20 +101,38 @@ pub(super) fn load_restore(
     }
     let restore_directory_size =
         crate::platform::CAPABILITIES.restore_directory_window_size && !has_regular_window;
-    load_restore_from(id, startup, restore_directory_size, cx, || {
+    load_restore_from(id, startup, restore_directory_size, restore_session, cx, || {
         crate::session::load().and_then(|session| session.startup_window_state())
     });
 }
 
+/// 展开 `--restore-session` 的包装：设置不允许恢复时，首窗实际执行的只是内部
+/// 意图，窗口几何也必须按内部意图处理，否则关掉恢复的用户仍会被搬回上次的位置。
+///
+/// `restore_session` 是调用方**已经取样过**的设置（`open_workspace_window_with_visibility`
+/// 在同一处读过设置），几何决策不再自己 `load()` 一次：同一个开窗动作里的
+/// 恢复意图与几何回放因此读的是同一份设置，而不是各自的两次落盘读取。
+fn effective_startup(startup: &WorkspaceStartup, restore_session: bool) -> &WorkspaceStartup {
+    match startup {
+        WorkspaceStartup::RestoreThen(inner) if !restore_session => {
+            effective_startup(inner, restore_session)
+        },
+        other => other,
+    }
+}
 fn load_restore_from(
     id: u64,
     startup: &WorkspaceStartup,
     restore_directory_size: bool,
+    restore_session: bool,
     cx: &mut App,
     load: impl FnOnce() -> Option<crate::session::WindowState>,
 ) {
-    let size_only = match startup {
+    let size_only = match effective_startup(startup, restore_session) {
         WorkspaceStartup::RestoreOrDefault if id == 1 => false,
+        // `--restore-session` 是显式“接着上次”：只有真会恢复会话时才回放上次的
+        // 窗口位置；设置关闭时 `effective_startup` 已把它展开成内部意图。
+        WorkspaceStartup::RestoreThen(_) if id == 1 => false,
         WorkspaceStartup::NewTerminal { cwd: Some(_) } if restore_directory_size => true,
         _ => return,
     };
@@ -429,6 +448,7 @@ mod tests {
                     id,
                     &launch,
                     crate::platform::CAPABILITIES.restore_directory_window_size,
+                    true,
                     cx,
                     || Some(saved),
                 );
@@ -440,11 +460,45 @@ mod tests {
                 };
                 assert_eq!(bounds.size, size(px(900.0), px(650.0)));
                 assert_eq!(restored_window(id, cx.global::<StartupWindow>()).unwrap().position, None);
-                load_restore_from(id + 1, &launch, false, cx, || {
+                load_restore_from(id + 1, &launch, false, true, cx, || {
                     panic!("an existing workspace owns the current window geometry")
                 });
                 assert!(!restored_size(id + 1, cx));
             }
+        });
+    }
+    /// `--restore-session` 的窗口几何必须跟随会话恢复设置：设置允许恢复时连位置
+    /// 一起回放（与 `RestoreOrDefault` 同规则）；设置关闭时退回内部意图的既有规则。
+    #[cfg(feature = "gpui-test-support")]
+    #[gpui::test]
+    fn restore_session_geometry_follows_the_restore_setting(cx: &mut gpui::TestAppContext) {
+        use super::super::startup::{initial_startup, with_restore};
+
+        cx.update(|cx| {
+            let cwd = Some(std::path::PathBuf::from("project"));
+            let saved = crate::session::WindowState {
+                width: 900,
+                height: 650,
+                position: Some((10, 20)),
+                maximized: true,
+                ..Default::default()
+            };
+            let wrapped = with_restore(initial_startup(cwd, None, false), false, false, true);
+            assert!(matches!(&wrapped, WorkspaceStartup::RestoreThen(_)));
+
+            // 设置允许恢复：首窗按 `RestoreOrDefault` 的规则回放上次位置。
+            cx.set_global(StartupWindow::default());
+            load_restore_from(1, &wrapped, true, true, cx, || Some(saved));
+            assert_eq!(
+                restored_window(1, cx.global::<StartupWindow>()).unwrap().position,
+                Some((10, 20))
+            );
+
+            // 设置关闭：展开成内部意图，目录启动仍然只取尺寸、不搬窗口位置。
+            cx.set_global(StartupWindow::default());
+            load_restore_from(1, &wrapped, true, false, cx, || Some(saved));
+            assert_eq!(restored_window(1, cx.global::<StartupWindow>()).unwrap().position, None);
+            assert!(restored_size(1, cx));
         });
     }
 

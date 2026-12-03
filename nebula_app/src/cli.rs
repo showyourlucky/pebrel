@@ -16,6 +16,7 @@ use crate::config::ui_config::Program;
 use crate::config::window::{Class, Identity};
 use crate::logging::LOG_TARGET_IPC_CONFIG;
 
+mod restore_launch;
 /// CLI options for the main Pebrel executable.
 #[derive(Parser, Default, Debug)]
 #[clap(
@@ -77,6 +78,7 @@ pub struct Options {
     #[clap(long)]
     pub daemon: bool,
 
+
     /// CLI options for config overrides.
     #[clap(skip)]
     pub config_options: ParsedOptions,
@@ -84,6 +86,10 @@ pub struct Options {
     /// Options which can be passed via IPC.
     #[clap(flatten)]
     pub window_options: WindowOptions,
+
+    /// 首窗启动形态开关（`--restore-session`），见 `cli/restore_launch.rs`。
+    #[clap(flatten)]
+    pub restore_launch: restore_launch::RestoreLaunchOptions,
 
     /// Subcommand passed to the CLI.
     #[clap(subcommand)]
@@ -1514,6 +1520,7 @@ mod tests {
         assert!(terminal.directory.is_none());
         assert!(terminal.command.is_empty());
     }
+
 
     #[test]
     fn dynamic_title_ignoring_options_by_default() {
