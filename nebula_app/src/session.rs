@@ -22,6 +22,7 @@ use crate::display::color::Rgb;
 
 pub(crate) mod codex_profile;
 mod identity;
+pub(crate) mod output_snapshot;
 #[cfg(test)]
 mod recovery_tests;
 mod window_layout;

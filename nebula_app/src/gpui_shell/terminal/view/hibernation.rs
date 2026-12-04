@@ -12,6 +12,15 @@ use crate::session::LaunchSession;
 
 const MAX_SLEEP_BYTES: usize = 4 * 1024 * 1024;
 
+/// 1 Hz 检查点复用上次抓屏快照的最短间隔，避免高频输出时每秒锁终端并序列化。
+const SCREEN_HISTORY_MIN_REFRESH: std::time::Duration = std::time::Duration::from_secs(10);
+
+#[derive(Default)]
+pub(super) struct ScreenHistoryCache {
+    captured_at: Option<std::time::Instant>,
+    scrollback: Option<Scrollback>,
+}
+
 pub(in crate::gpui_shell) struct SleepCandidate {
     pub cwd: PathBuf,
     pub launch: LaunchSession,
@@ -36,6 +45,34 @@ fn no_child_processes(shell_pid: u32) -> bool {
 }
 
 impl TerminalView {
+    /// 捕获当前主屏与回滚历史用于会话持久化恢复（跳过全屏备用屏）。
+    ///
+    /// `refresh == false`（1 Hz 检查点）时，距上次捕获不足 10 秒直接复用缓存；
+    /// 退出/关窗等关键保存点传 `true` 强制抓最新画面。
+    pub(in crate::gpui_shell) fn capture_screen_scrollback(
+        &self,
+        refresh: bool,
+    ) -> Option<Scrollback> {
+        let now = std::time::Instant::now();
+        if !refresh {
+            let cache = self.screen_history_cache.borrow();
+            if cache.captured_at.is_some_and(|last| {
+                now.saturating_duration_since(last) < SCREEN_HISTORY_MIN_REFRESH
+            }) {
+                return cache.scrollback.clone();
+            }
+        }
+        let session = self.session.as_ref()?;
+        let snapshot = session
+            .term
+            .lock()
+            .capture_screen_scrollback(crate::session::output_snapshot::MAX_PANE_OUTPUT_BYTES);
+        let mut cache = self.screen_history_cache.borrow_mut();
+        cache.captured_at = Some(now);
+        cache.scrollback = snapshot.clone();
+        snapshot
+    }
+
     pub(in crate::gpui_shell) fn has_been_idle_for(&self, timeout: std::time::Duration) -> bool {
         !self.output_visible && self.sleep_idle_since.elapsed() >= timeout
     }

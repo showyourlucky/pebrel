@@ -1,10 +1,17 @@
 use std::mem::size_of;
 
+#[cfg(feature = "serde")]
+use serde::{Deserialize, Serialize};
+use unicode_width::UnicodeWidthChar as _;
+
+use super::cell::Flags;
 use super::{Cell, Column, Dimensions, Line, Term, TermMode};
 use crate::grid::GridCell as _;
 
 /// A compact, in-memory copy of terminal output for a replacement PTY.
 /// Each row stores just the prefix through its last non-default cell.
+#[derive(Clone)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct Scrollback {
     columns: usize,
     rows: Vec<Vec<Cell>>,
@@ -14,6 +21,49 @@ pub struct Scrollback {
 impl Scrollback {
     pub fn was_truncated(&self) -> bool {
         self.truncated
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    /// 在恢复的历史回滚区末尾追加一条暗色分隔提示行（自动处理中文宽字符并防止重复叠加）。
+    pub fn append_notice_line(&mut self, text: &str) {
+        if self.rows.is_empty() || self.columns == 0 || text.trim().is_empty() {
+            return;
+        }
+        let mut cells = Vec::new();
+        for ch in text.chars() {
+            if ch.is_control() {
+                continue;
+            }
+            let width = ch.width().unwrap_or(0);
+            if width == 0 {
+                continue;
+            }
+            if cells.len() + width > self.columns {
+                break;
+            }
+            let mut cell = Cell { c: ch, ..Cell::default() };
+            cell.flags.insert(Flags::DIM);
+            if width == 2 {
+                cell.flags.insert(Flags::WIDE_CHAR);
+                cells.push(cell);
+                let mut spacer = Cell::default();
+                spacer.flags.insert(Flags::DIM | Flags::WIDE_CHAR_SPACER);
+                cells.push(spacer);
+            } else {
+                cells.push(cell);
+            }
+        }
+        if cells.is_empty() {
+            return;
+        }
+        // 连续重启但未输出新内容时，末尾可能已是同一条提示行，避免重复叠加。
+        if self.rows.last().is_some_and(|last| *last == cells) {
+            return;
+        }
+        self.rows.push(cells);
     }
 }
 
@@ -64,12 +114,52 @@ impl<T> Term<T> {
     /// image/reader data. Exceeding the budget omits older rows.
     pub fn capture_scrollback(&self, max_bytes: usize) -> Option<Scrollback> {
         let before_prompt = self.scrollback_cutoff()?;
-        let top = self.grid.topmost_line().0;
+        Some(self.capture_rows(self.grid.topmost_line().0, before_prompt, max_bytes))
+    }
+
+    /// 捕获当前主屏（裁剪底部空白行）与回滚历史，不依赖 OSC 133 提示符标记。
+    ///
+    /// - 备用屏（如 vim / htop）直接跳过，避免把全屏 TUI 界面存成历史输出；
+    /// - 若刚冷启动恢复且历史仍暂存在 `pty_startup.scrollback` 中尚未落盘进网格，
+    ///   直接复用该暂存快照，防止首次自动保存把历史误判为空并清掉磁盘快照。
+    pub fn capture_screen_scrollback(&self, max_bytes: usize) -> Option<Scrollback> {
+        if self.mode.contains(TermMode::ALT_SCREEN) || self.columns() == 0 {
+            return None;
+        }
+        let blank = Cell::default();
+        let last_non_empty = (0..self.screen_lines())
+            .rev()
+            .find(|&row_ix| self.grid[Line(row_ix as i32)][..].iter().any(|cell| *cell != blank));
+        let end_exclusive = match last_non_empty {
+            Some(row_ix) => (row_ix + 1) as i32,
+            None if self.grid.history_size() > 0 => 0,
+            None => {
+                return self
+                    .pty_startup
+                    .scrollback
+                    .as_ref()
+                    .filter(|pending| !pending.is_empty())
+                    .cloned();
+            },
+        };
+        let snapshot = self.capture_rows(self.grid.topmost_line().0, end_exclusive, max_bytes);
+        if snapshot.is_empty() {
+            return self
+                .pty_startup
+                .scrollback
+                .as_ref()
+                .filter(|pending| !pending.is_empty())
+                .cloned();
+        }
+        Some(snapshot)
+    }
+
+    fn capture_rows(&self, top: i32, end_exclusive: i32, max_bytes: usize) -> Scrollback {
         let mut rows = Vec::new();
         let mut used = 0usize;
         let mut truncated = false;
         let blank = Cell::default();
-        for line in (top..before_prompt).rev() {
+        for line in (top..end_exclusive).rev() {
             let row = &self.grid[Line(line)][..];
             let length = row.iter().rposition(|cell| *cell != blank).map_or(0, |i| i + 1);
             let mut bytes = size_of::<Vec<Cell>>() + length * size_of::<Cell>();
@@ -93,7 +183,7 @@ impl<T> Term<T> {
             rows.push(cells);
         }
         rows.reverse();
-        Some(Scrollback { columns: self.columns(), rows, truncated })
+        Scrollback { columns: self.columns(), rows, truncated }
     }
 
     pub(in crate::term) fn install_scrollback(&mut self, scrollback: Scrollback) {
@@ -204,5 +294,54 @@ mod tests {
         assert!(snapshot.was_truncated());
         parser.advance(&mut source, b"draft\x1b[5D");
         assert!(source.capture_scrollback(1024 * 1024).is_none());
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn screen_scrollback_captures_preserves_pending_and_flushes_without_prompt_marks() {
+        let mut source = Term::new(Config::default(), &TermSize::new(24, 4), VoidListener);
+        let mut parser = Processor::<StdSyncHandler>::default();
+        assert!(source.capture_screen_scrollback(64 * 1024).is_none());
+
+        parser.advance(&mut source, "line-1\r\nline-2 中文\r\n".as_bytes());
+        let snapshot = source
+            .capture_screen_scrollback(64 * 1024)
+            .expect("main screen output must be captured without prompt marks");
+        let encoded = serde_json::to_vec(&snapshot).expect("serialize scrollback");
+        let decoded: Scrollback = serde_json::from_slice(&encoded).expect("deserialize scrollback");
+
+        let mut target = Term::new(Config::default(), &TermSize::new(24, 4), VoidListener);
+        target.seed_scrollback(decoded);
+        // 即使尚未收到 ConPTY 清屏或 OSC 133，立即抓屏也不能丢掉待安装的快照。
+        assert!(target.capture_screen_scrollback(64 * 1024).is_some());
+        // 兜底刷出应把历史写入回滚区（不依赖 ESC[3J / OSC 133）。
+        target.flush_pending_scrollback();
+        assert_eq!(target.history_size(), 2);
+        let restored = target
+            .bounds_to_string(Point::new(Line(-2), Column(0)), Point::new(Line(-1), Column(23)));
+        assert_eq!(restored, "line-1\nline-2 中文");
+
+        // 备用屏（如 vim / htop）直接跳过捕获。
+        parser.advance(&mut source, b"\x1b[?1049hfullscreen tui");
+        assert!(source.capture_screen_scrollback(64 * 1024).is_none());
+    }
+
+    #[test]
+    fn append_notice_line_handles_wide_chars_and_deduplicates() {
+        let mut source = Term::new(Config::default(), &TermSize::new(40, 4), VoidListener);
+        let mut parser = Processor::<StdSyncHandler>::default();
+        parser.advance(&mut source, b"prev output\r\n");
+        let mut snapshot = source.capture_screen_scrollback(64 * 1024).unwrap();
+        let notice = "── 以上为恢复历史 ──";
+        snapshot.append_notice_line(notice);
+        snapshot.append_notice_line(notice);
+        assert_eq!(snapshot.rows.len(), 2, "duplicate notice lines must not stack");
+
+        let mut target = Term::new(Config::default(), &TermSize::new(40, 4), VoidListener);
+        target.seed_scrollback(snapshot);
+        target.flush_pending_scrollback();
+        let restored = target
+            .bounds_to_string(Point::new(Line(-2), Column(0)), Point::new(Line(-1), Column(39)));
+        assert_eq!(restored, "prev output\n── 以上为恢复历史 ──");
     }
 }

@@ -27,4 +27,13 @@ impl<T> Term<T> {
             self.install_scrollback(snapshot);
         }
     }
+
+    /// 兜底刷出尚未安装的启动回滚历史：用于不发 `ESC[3J` 且未启用 OSC 133 的 Shell（如 cmd / 普通 Bash）。
+    pub fn flush_pending_scrollback(&mut self) -> bool {
+        let Some(snapshot) = self.pty_startup.scrollback.take() else {
+            return false;
+        };
+        self.install_scrollback(snapshot);
+        true
+    }
 }

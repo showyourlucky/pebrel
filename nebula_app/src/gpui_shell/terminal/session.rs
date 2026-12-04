@@ -262,7 +262,7 @@ pub(super) fn spawn_with_scrollback(
     let term = Arc::new(FairMutex::new(Term::new(term_config, &grid, proxy.clone())));
 
     tty::setup_env();
-    let pty = if scrollback.is_some() {
+    let pty = if scrollback.is_some() && options.working_directory.is_some() {
         tty::new_with_required_directory(&options, window_size, 0)?
     } else {
         tty::new(&options, window_size, 0)?

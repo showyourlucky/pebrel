@@ -42,6 +42,7 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let had_scrollback = scrollback.as_ref().is_some_and(|pending| pending.is_some());
         crate::gpui_shell::font_loading::ensure_selected(cx);
         // 字体、调色板与终端启动配置来自用户配置（nebula.toml +
         // nebula_settings.txt，bootstrap 时装载为全局 Settings）。
@@ -474,6 +475,7 @@ impl TerminalView {
             last_output_frame: None,
             sleep_idle_since: std::time::Instant::now(),
             power_shell_sleep_epoch: None,
+            screen_history_cache: std::cell::RefCell::default(),
             output_trailing_frame: None,
             _cursor_blink_subscriptions: cursor_blink_subscriptions,
             default_cursor_style,
@@ -506,6 +508,23 @@ impl TerminalView {
         // `set_color_scheme` 的同值去重吞掉，订阅方漏收第一条通知。
         if let Some(session) = &view.session {
             session.term.lock().set_color_scheme(view.palette.is_dark());
+        }
+        #[cfg(windows)]
+        if had_scrollback {
+            // 兜底：若目标 Shell 启动时不发 `ESC[3J` 也不发 OSC 133，等待 ConPTY 初始清屏
+            // 窗口过去后主动将暂存的恢复历史刷入回滚区并触发重绘。
+            let executor = cx.background_executor().clone();
+            cx.spawn(async move |this, cx| {
+                executor.timer(std::time::Duration::from_millis(800)).await;
+                let _ = this.update(cx, |view, cx| {
+                    if let Some(session) = &view.session
+                        && session.term.lock().flush_pending_scrollback()
+                    {
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
         }
         view.refresh_ssh_label();
         view.restart_cursor_blink(cx);

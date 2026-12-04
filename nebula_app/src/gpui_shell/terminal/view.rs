@@ -533,6 +533,7 @@ pub struct TerminalView {
     last_output_frame: Option<std::time::Instant>,
     sleep_idle_since: std::time::Instant,
     power_shell_sleep_epoch: Option<u64>,
+    screen_history_cache: std::cell::RefCell<hibernation::ScreenHistoryCache>,
     /// 在途的输出尾帧定时器（间隔内批次的补帧）。
     output_trailing_frame: Option<gpui::Task<()>>,
     _cursor_blink_subscriptions: [gpui::Subscription; 3],

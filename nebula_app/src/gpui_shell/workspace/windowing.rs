@@ -1309,10 +1309,24 @@ pub(crate) fn autosave_tick(cx: &mut App) {
     }
 }
 
-fn combined_session(
-    mut current: Option<(u64, crate::session::Session)>,
+fn combined_session_with_outputs(
+    mut current: Option<(
+        u64,
+        crate::session::Session,
+        Option<
+            std::collections::BTreeMap<
+                (usize, usize),
+                nebula_terminal::term::grid_content::Scrollback,
+            >,
+        >,
+    )>,
+    refresh_outputs: bool,
+    collect_outputs: bool,
     cx: &mut App,
-) -> Option<crate::session::Session> {
+) -> (
+    Option<crate::session::Session>,
+    std::collections::BTreeMap<String, nebula_terminal::term::grid_content::Scrollback>,
+) {
     let mut entries = cx
         .global::<WindowRegistry>()
         .entries
@@ -1328,27 +1342,54 @@ fn combined_session(
             entries.iter().max_by_key(|entry| entry.last_activated).map(|entry| entry.handle)
         });
     let mut sessions = Vec::new();
+    let mut all_outputs = std::collections::BTreeMap::new();
+    let mut tab_offset = 0usize;
     for entry in entries {
-        let session = if current.as_ref().is_some_and(|(id, _)| *id == entry.runtime_window_id) {
-            current.take().expect("current window snapshot exists").1
-        } else {
-            let Some(workspace) = entry.workspace.upgrade() else { continue };
-            let mut session = workspace.read(cx).snapshot_session(cx);
-            session.window = entry
-                .handle
-                .update(cx, |_, window, cx| startup_geometry::capture_window(window, cx))
-                .ok();
-            session
-        };
+        let (session, window_outputs) =
+            if current.as_ref().is_some_and(|(id, _, _)| *id == entry.runtime_window_id) {
+                let (_, session, outputs) = current.take().expect("current window snapshot exists");
+                (session, outputs.unwrap_or_default())
+            } else {
+                let Some(workspace) = entry.workspace.upgrade() else { continue };
+                let (mut session, outputs) = {
+                    let ws = workspace.read(cx);
+                    let session = ws.snapshot_session(cx);
+                    let outputs = if collect_outputs {
+                        ws.snapshot_outputs(refresh_outputs, cx)
+                    } else {
+                        std::collections::BTreeMap::new()
+                    };
+                    (session, outputs)
+                };
+                session.window = entry
+                    .handle
+                    .update(cx, |_, window, cx| startup_geometry::capture_window(window, cx))
+                    .ok();
+                (session, outputs)
+            };
+        for ((tab_ix, pane_ix), scrollback) in window_outputs {
+            all_outputs.insert(
+                crate::session::output_snapshot::pane_key(tab_offset + tab_ix, pane_ix),
+                scrollback,
+            );
+        }
+        tab_offset = tab_offset.saturating_add(session.tabs.len());
         sessions.push((active_handle == Some(entry.handle), session));
     }
-    combine_sessions(sessions)
+    (combine_sessions(sessions), all_outputs)
 }
 
 fn save_combined_session(cx: &mut App, clean: bool) -> std::io::Result<()> {
-    let session = combined_session(None, cx);
+    let (session, outputs) = combined_session_with_outputs(None, clean, true, cx);
+    let has_session = session.is_some();
     let reason = if clean { SaveReason::Quit } else { SaveReason::Checkpoint };
-    persist_session_snapshot(session, reason, cx)
+    persist_session_snapshot(session, reason, cx)?;
+    // 最后一个窗口注销后 `on_app_quit` 仍会调用此处且 `session == None`，
+    // `session_persistence` 会保留关窗快照，此处不得用空 `outputs` 误删刚落盘的 `session-output.json`。
+    if has_session {
+        crate::session::output_snapshot::save(outputs);
+    }
+    Ok(())
 }
 
 fn persist_session_snapshot(
@@ -1366,7 +1407,41 @@ fn persist_session_snapshot(
 
 pub(super) fn save_current_window_session(
     runtime_window_id: u64,
+    session: crate::session::Session,
+    reason: SaveReason,
+    window: &Window,
+    cx: &mut App,
+) -> std::io::Result<()> {
+    save_current_window_session_inner(runtime_window_id, session, None, reason, window, cx)
+}
+
+pub(super) fn save_current_window_session_with_outputs(
+    runtime_window_id: u64,
+    session: crate::session::Session,
+    current_outputs: std::collections::BTreeMap<
+        (usize, usize),
+        nebula_terminal::term::grid_content::Scrollback,
+    >,
+    reason: SaveReason,
+    window: &Window,
+    cx: &mut App,
+) -> std::io::Result<()> {
+    save_current_window_session_inner(
+        runtime_window_id,
+        session,
+        Some(current_outputs),
+        reason,
+        window,
+        cx,
+    )
+}
+
+fn save_current_window_session_inner(
+    runtime_window_id: u64,
     mut session: crate::session::Session,
+    current_outputs: Option<
+        std::collections::BTreeMap<(usize, usize), nebula_terminal::term::grid_content::Scrollback>,
+    >,
     reason: SaveReason,
     window: &Window,
     cx: &mut App,
@@ -1376,9 +1451,19 @@ pub(super) fn save_current_window_session(
     }) {
         return Ok(());
     }
+    let save_outputs = current_outputs.is_some();
     session.window = Some(startup_geometry::capture_window(window, cx));
-    let session = combined_session(Some((runtime_window_id, session)), cx);
-    persist_session_snapshot(session, reason, cx)
+    let (session, outputs) = combined_session_with_outputs(
+        Some((runtime_window_id, session, current_outputs)),
+        save_outputs,
+        save_outputs,
+        cx,
+    );
+    persist_session_snapshot(session, reason, cx)?;
+    if save_outputs {
+        crate::session::output_snapshot::save(outputs);
+    }
+    Ok(())
 }
 
 pub(crate) fn move_tab_to_new_window(payload: CrossWindowTabDrag, cx: &mut App) {
@@ -1470,7 +1555,7 @@ pub(crate) fn close_empty_workspace_window(
     });
     unregister(runtime_window_id, cx);
     if regular {
-        let session = combined_session(None, cx);
+        let (session, outputs) = combined_session_with_outputs(None, true, true, cx);
         let reason =
             if session.is_some() { SaveReason::TabsClosed } else { SaveReason::WindowClose };
         let session = session.unwrap_or_else(|| {
@@ -1481,6 +1566,7 @@ pub(crate) fn close_empty_workspace_window(
         if let Err(error) = persist_session_snapshot(Some(session), reason, cx) {
             log::warn!("Could not save empty workspace: {error}");
         }
+        crate::session::output_snapshot::save(outputs);
     }
     window.remove_window();
 }

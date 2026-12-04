@@ -39,6 +39,10 @@ pub(super) struct SleepingTab {
 }
 
 impl SleepingTab {
+    pub(super) fn history(&self) -> Option<&Scrollback> {
+        self.history.as_ref().filter(|history| !history.is_empty())
+    }
+
     pub(super) fn session(&self, meta: super::TabMeta) -> TabSession {
         let cwd = self.cwd.to_string_lossy().into_owned();
         TabSession {
