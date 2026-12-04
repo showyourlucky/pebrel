@@ -854,7 +854,7 @@ impl NebulaWorkspace {
             settings_restore_sidebar_collapsed: None,
             settings_restore_side_panel_open: false,
             sidebar_collapsed: false,
-            sidebar_tab_layout: sidebar_groups::SidebarTabLayout::default(),
+            sidebar_tab_layout: sidebar_groups::SidebarTabLayout::from_runtime(&runtime),
             tabs_position: runtime.tabs_position,
             density: runtime.density,
             sidebar_width,
@@ -990,30 +990,6 @@ impl NebulaWorkspace {
                 crate::shell_detect::shell_short_tag(shell_id.as_deref().unwrap_or(name)).into(),
             ),
         }
-    }
-
-    /// 设置或系统外观变化后的统一热应用：重载全局 `Settings`（主题经
-    /// follow_system 折算）、逐终端刷新、重建 chrome 令牌。
-    fn apply_runtime_settings(&mut self, cx: &mut Context<Self>) {
-        let (runtime, settings) = crate::gpui_shell::config::Settings::load_current_snapshot(cx);
-        cx.set_global(settings);
-        for tab in &self.tabs {
-            if let WorkspaceTab::Terminal { panes, .. } = tab {
-                for pane in panes {
-                    pane.view.update(cx, |view, cx| view.apply_settings(cx));
-                }
-            }
-        }
-        crate::gpui_shell::theme::apply_chrome_theme(cx);
-        crate::gpui_shell::apply_app_icon(runtime.app_icon, cx);
-        self.sidebar_width = runtime.sidebar_width;
-        self.tabs_position = runtime.tabs_position;
-        self.density = runtime.density;
-        self.reveal_active_tab(cx);
-        self.sync_settings_layout(tab_reveal_instant(cx));
-        self.sidebar_resizing = None;
-        self.reveal_if_tray_disabled(cx);
-        cx.notify();
     }
 
     fn add_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {

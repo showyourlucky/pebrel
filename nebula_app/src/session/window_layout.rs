@@ -8,6 +8,9 @@ pub struct WindowLayout {
     active_tab: usize,
     active: bool,
     window: Option<WindowState>,
+    /// 窗口自己的折叠列表；缺失表示旧格式，空列表表示明确全部展开。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    collapsed_groups: Option<Vec<String>>,
 }
 
 pub(crate) fn combine_sessions(
@@ -24,8 +27,14 @@ pub(crate) fn combine_sessions(
             active_tab: session.active_tab,
             active,
             window: session.window,
+            collapsed_groups: Some(session.collapsed_groups.clone()),
         });
         combined.boot_attempts = combined.boot_attempts.max(session.boot_attempts);
+        for key in session.collapsed_groups {
+            if !combined.collapsed_groups.contains(&key) {
+                combined.collapsed_groups.push(key);
+            }
+        }
         combined.tabs.extend(session.tabs);
     }
     if let Some(session) = combined.as_mut() {
@@ -85,6 +94,9 @@ impl Session {
             window.boot_attempts = self.boot_attempts;
             window.clean_exit = self.clean_exit;
             window.window = layout.window;
+            // 新格式以窗口状态为准；旧格式没有窗口字段时才沿用全局并集。
+            window.collapsed_groups =
+                layout.collapsed_groups.unwrap_or_else(|| self.collapsed_groups.clone());
             if tab_offset > 0 {
                 window.output_tab_offset = Some(tab_offset);
             }
@@ -176,6 +188,47 @@ mod tests {
         assert_eq!(before.tabs, after.tabs);
         assert_ne!(before.window_layout, after.window_layout);
         assert_ne!(before, after, "autosave must persist window-only changes");
+    }
+
+    #[test]
+    fn sidebar_collapsed_groups_round_trip_per_window_including_explicit_empty() {
+        let mut first = window(&["/same"], 0);
+        first.collapsed_groups = vec!["dir:/same".into()];
+        let second = window(&["/same"], 0);
+        let combined = combine_sessions([(true, first.clone()), (false, second.clone())]).unwrap();
+        // 同一项目在两扇窗口中分别折叠和展开，序列化后仍须保留窗口归属。
+        let json = serde_json::to_string(&combined).unwrap();
+        let loaded: Session = serde_json::from_str(&json).unwrap();
+        let restored = loaded.into_update_windows().unwrap();
+        assert!(restored[0].collapsed_groups.is_empty(), "展开窗口不能继承其它窗口的折叠状态");
+        assert_eq!(restored[1].collapsed_groups, first.collapsed_groups);
+
+        // 交换折叠归属不改变全局并集，但必须改变快照，触发自动保存。
+        let mut first_expanded = first;
+        first_expanded.collapsed_groups.clear();
+        let mut second_collapsed = second;
+        second_collapsed.collapsed_groups = vec!["dir:/same".into()];
+        let swapped =
+            combine_sessions([(true, first_expanded), (false, second_collapsed)]).unwrap();
+        assert_eq!(combined.collapsed_groups, swapped.collapsed_groups);
+        assert_ne!(combined, swapped, "窗口折叠状态变化必须触发保存");
+    }
+
+    #[test]
+    fn sidebar_collapsed_groups_legacy_window_layout_uses_global_fallback() {
+        let mut combined =
+            combine_sessions([(false, window(&["/first"], 0)), (true, window(&["/second"], 0))])
+                .unwrap();
+        combined.collapsed_groups = vec!["shell:PWSH".into()];
+        let mut json = serde_json::to_value(&combined).unwrap();
+        // 模拟旧格式：窗口布局不含折叠字段，只能沿用原有的全局列表。
+        for layout in json["window_layout"].as_array_mut().unwrap() {
+            layout.as_object_mut().unwrap().remove("collapsed_groups");
+        }
+        let loaded: Session = serde_json::from_value(json).unwrap();
+        for restored in loaded.into_update_windows().unwrap() {
+            assert_eq!(restored.collapsed_groups, combined.collapsed_groups);
+        }
     }
 
     #[test]

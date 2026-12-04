@@ -533,6 +533,11 @@ mod tests {
     fn dragging_sidebar_tabs_reorders_the_visible_recent_list(cx: &mut TestAppContext) {
         use crate::gpui_shell::workspace::sidebar_groups::{SidebarTabOrder, SidebarTabRow};
 
+        // 拖拽会保存排序；与其它设置夹具串行执行，退出时恢复用户原始配置。
+        let _settings_lock = crate::gpui_shell::settings_fixture::lock_theme_studio();
+        let _settings_bytes = crate::gpui_shell::settings_fixture::SettingsBytesGuard::capture();
+        nebula_settings::persist_keys(&[("sidebar_grouping", "none".into())])
+            .expect("准备无分组侧栏测试设置失败");
         let (workspace, _terminals, _receivers, mut window) =
             open_painted_workspace(&[1, 1, 1, 1], cx);
         workspace.update(&mut window, |workspace, cx| {

@@ -253,12 +253,23 @@ pub struct TabSession {
     /// v4: focused leaf as a depth-first index into `layout`.
     #[serde(default)]
     pub active_pane: usize,
+    /// 无分组侧栏模式下，该标签下方是否显示自定义分割线。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sidebar_divider: bool,
 }
 
 impl TabSession {
     /// A v3-shaped tab: one pane at `cwd`, default shell.
     pub fn single(cwd: String, custom_name: Option<String>, color: Option<Rgb>) -> Self {
-        Self { cwd, custom_name, color, launch: None, layout: None, active_pane: 0 }
+        Self {
+            cwd,
+            custom_name,
+            color,
+            launch: None,
+            layout: None,
+            active_pane: 0,
+            sidebar_divider: false,
+        }
     }
 }
 
@@ -307,6 +318,9 @@ pub struct Session {
     /// 多窗口更新拆分后，透传合并会话的标签/分屏结构指纹，供各窗口校验 `session-output.json`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_layout_hash: Option<u64>,
+    /// 侧栏中用户手动折叠的标签分组键列表；为空时不落盘。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collapsed_groups: Vec<String>,
 }
 
 impl Session {
@@ -321,6 +335,7 @@ impl Session {
             clean_exit: false,
             output_tab_offset: None,
             output_layout_hash: None,
+            collapsed_groups: Vec::new(),
         }
     }
 

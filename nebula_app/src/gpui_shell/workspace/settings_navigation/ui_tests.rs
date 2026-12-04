@@ -82,6 +82,39 @@ fn numbered_tab_shortcuts() -> [&'static str; 2] {
 }
 
 #[gpui::test]
+fn settings_hot_apply_refreshes_sidebar_modes_in_existing_workspace(cx: &mut TestAppContext) {
+    // 需前后两次读取共享配置并断言一致，持锁与写盘测试串行避免并发竞态。
+    let _settings_lock = crate::gpui_shell::settings_fixture::lock_theme_studio();
+    let (_directory, workspace, mut cx) = open_workspace(0, cx);
+    let runtime = nebula_settings::RuntimeSettings::load();
+    let mut stale = runtime.clone();
+    // 不改磁盘配置，构造与已保存模式不同的窗口内存，模拟重置前的旧状态。
+    stale.sidebar_grouping =
+        if runtime.sidebar_grouping == nebula_settings::SidebarGroupingMode::None {
+            nebula_settings::SidebarGroupingMode::Shell
+        } else {
+            nebula_settings::SidebarGroupingMode::None
+        };
+    stale.sidebar_tab_order =
+        if runtime.sidebar_tab_order == nebula_settings::SidebarTabOrderMode::Manual {
+            nebula_settings::SidebarTabOrderMode::Created
+        } else {
+            nebula_settings::SidebarTabOrderMode::Manual
+        };
+    workspace.update(&mut cx, |workspace, cx| {
+        workspace.sidebar_tab_layout = sidebar_groups::SidebarTabLayout::from_runtime(&stale);
+        workspace.sidebar_tab_layout.restore_collapsed_keys(&["shell:PWSH".into()]);
+        workspace.apply_runtime_settings(cx);
+        let expected = sidebar_groups::SidebarTabLayout::from_runtime(&runtime);
+        assert!(workspace.sidebar_tab_layout.order == expected.order, "已有窗口必须同步已保存排序");
+        assert!(
+            workspace.sidebar_tab_layout.collapsed_keys().is_empty(),
+            "分组变化必须清理旧折叠键"
+        );
+    });
+}
+
+#[gpui::test]
 fn settings_sidebar_is_flush_with_the_titlebar_and_gear_closes_the_page(cx: &mut TestAppContext) {
     let (_directory, workspace, mut cx) = open_workspace(1, cx);
     workspace.update(&mut cx, |workspace, cx| {

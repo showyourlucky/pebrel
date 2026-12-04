@@ -142,8 +142,11 @@ impl NebulaWorkspace {
         }
         let Some(to) = move_target(self.active, self.tabs.len(), right) else { return };
         let from = self.active;
+        // 键盘挪动即视为用户显式选定手动排序，与菜单/拖拽同样落盘：只改内存的话，
+        // 之后任何一次设置热应用（apply_runtime_settings → apply_runtime）都会把
+        // 顺序拽回文件里的旧值，刚挪好的标签会当场跳回去。
         if self.tabs_position == nebula_settings::TabsPositionName::Sidebar {
-            self.sidebar_tab_layout.order = super::sidebar_groups::SidebarTabOrder::Manual;
+            self.sidebar_tab_layout.set_order(super::sidebar_groups::SidebarTabOrder::Manual);
         }
         self.move_tab(from, to, window, cx);
         // 顶栏模式下标签可能刚被挪出可视窗口；侧栏模式同样按整行窗口对齐。

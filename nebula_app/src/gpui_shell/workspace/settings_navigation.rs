@@ -5,7 +5,7 @@ use crate::gpui_shell::prelude::IconName;
 
 use super::{
     NebulaWorkspace, SettingsPane, SettingsPaneEvent, SidebarActivity, TabPresentation,
-    tab_reveal_instant,
+    WorkspaceTab, tab_reveal_instant,
 };
 
 #[cfg(all(test, feature = "gpui-test-support"))]
@@ -25,6 +25,31 @@ fn sidebar_state(
 }
 
 impl NebulaWorkspace {
+    /// 设置或系统外观变化后的统一热应用：重载全局 `Settings`（主题经
+    /// follow_system 折算）、逐终端刷新、重建 chrome 令牌。
+    pub(super) fn apply_runtime_settings(&mut self, cx: &mut Context<Self>) {
+        let (runtime, settings) = crate::gpui_shell::config::Settings::load_current_snapshot(cx);
+        cx.set_global(settings);
+        for tab in &self.tabs {
+            if let WorkspaceTab::Terminal { panes, .. } = tab {
+                for pane in panes {
+                    pane.view.update(cx, |view, cx| view.apply_settings(cx));
+                }
+            }
+        }
+        crate::gpui_shell::theme::apply_chrome_theme(cx);
+        crate::gpui_shell::apply_app_icon(runtime.app_icon, cx);
+        self.sidebar_width = runtime.sidebar_width;
+        self.sidebar_tab_layout.apply_runtime(&runtime);
+        self.tabs_position = runtime.tabs_position;
+        self.density = runtime.density;
+        self.reveal_active_tab(cx);
+        self.sync_settings_layout(tab_reveal_instant(cx));
+        self.sidebar_resizing = None;
+        self.reveal_if_tray_disabled(cx);
+        cx.notify();
+    }
+
     /// 热应用设置页变更，并把 SSH 连接请求转为新标签。
     pub(super) fn on_settings_event(
         &mut self,

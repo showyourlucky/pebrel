@@ -103,6 +103,8 @@ const RESET_KEYS: &[&str] = &[
     "terminal_effect_parameter_4",
     "panel_resize",
     "sidebar_w",
+    "sidebar_grouping",
+    "sidebar_tab_order",
     "ssh_proxy_mode",
     "ssh_proxy_url",
     "ssh_proxy_no_proxy",

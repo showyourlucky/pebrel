@@ -1066,6 +1066,10 @@ pub struct RuntimeSettings {
     pub panel_resize: bool,
     /// 左侧 Tab 栏逻辑宽；与旧壳的持久化键、钳制范围共用。
     pub sidebar_width: f32,
+    /// 左侧 Tab 栏分组模式（无 / 按项目 / 按 Shell）。
+    pub sidebar_grouping: SidebarGroupingMode,
+    /// 左侧 Tab 栏排序模式（创建时间 / 最近使用 / 手动）。
+    pub sidebar_tab_order: SidebarTabOrderMode,
     pub ssh_proxy_mode: ProxyModeName,
     pub ssh_proxy_url: String,
     pub ssh_proxy_no_proxy: String,
@@ -1101,6 +1105,62 @@ pub struct ThemeCardGeometry {
     pub gutter: f32,
     pub shadow: bool,
     pub divider: f32,
+}
+
+/// 左侧标签栏的视觉分组模式。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SidebarGroupingMode {
+    #[default]
+    None,
+    Project,
+    Shell,
+}
+
+impl SidebarGroupingMode {
+    pub fn from_settings(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "none" => Some(Self::None),
+            "project" => Some(Self::Project),
+            "shell" => Some(Self::Shell),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Project => "project",
+            Self::Shell => "shell",
+        }
+    }
+}
+
+/// 左侧标签栏的排序模式。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SidebarTabOrderMode {
+    #[default]
+    Created,
+    Recent,
+    Manual,
+}
+
+impl SidebarTabOrderMode {
+    pub fn from_settings(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "created" => Some(Self::Created),
+            "recent" => Some(Self::Recent),
+            "manual" => Some(Self::Manual),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Created => "created",
+            Self::Recent => "recent",
+            Self::Manual => "manual",
+        }
+    }
 }
 
 /// 旧壳默认快速终端热键。
@@ -1277,6 +1337,14 @@ impl RuntimeSettings {
                 .f32("sidebar_w")
                 .map(|width| width.clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH))
                 .unwrap_or(DEFAULT_SIDEBAR_WIDTH),
+            sidebar_grouping: raw
+                .value("sidebar_grouping")
+                .and_then(SidebarGroupingMode::from_settings)
+                .unwrap_or_default(),
+            sidebar_tab_order: raw
+                .value("sidebar_tab_order")
+                .and_then(SidebarTabOrderMode::from_settings)
+                .unwrap_or_default(),
             ssh_proxy_mode: raw
                 .value("ssh_proxy_mode")
                 .and_then(ProxyModeName::from_settings)

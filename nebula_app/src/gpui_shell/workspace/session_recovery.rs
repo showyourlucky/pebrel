@@ -61,6 +61,7 @@ impl NebulaWorkspace {
             cx,
         ) > 0;
         if restored {
+            self.sidebar_tab_layout.restore_collapsed_keys(&session.collapsed_groups);
             self.active = session.active_tab.min(self.tabs.len().saturating_sub(1));
             self.focus_active(window, cx);
         }
@@ -143,6 +144,7 @@ impl NebulaWorkspace {
         if restored == 0 {
             return false;
         }
+        self.sidebar_tab_layout.restore_collapsed_keys(&session.collapsed_groups);
         self.active = session.active_tab.min(self.tabs.len().saturating_sub(1));
         self.focus_active(window, cx);
         let message = if crashed {
@@ -318,6 +320,7 @@ impl NebulaWorkspace {
                 color: tab.color,
                 shell_tag: Self::launch_shell_tag(&saved_launch),
                 launch: Some(saved_launch),
+                sidebar_divider: tab.sidebar_divider,
                 ..TabMeta::default()
             },
         );
@@ -423,9 +426,12 @@ impl NebulaWorkspace {
                 launch: Some(launch),
                 layout: Some(layout),
                 active_pane,
+                sidebar_divider: meta.sidebar_divider,
             });
         }
-        Session::new(active_out, tabs)
+        let mut session = Session::new(active_out, tabs);
+        session.collapsed_groups = self.sidebar_tab_layout.collapsed_keys();
+        session
     }
 
     /// 按与 `snapshot_session` 一致的标签与分屏顺序采集本窗口各 pane 的静态输出快照。
@@ -547,6 +553,7 @@ mod cold_start_tests {
                     launch: Some(launch),
                 }),
                 active_pane: 0,
+                sidebar_divider: false,
             }
         };
         let session = Session::new(

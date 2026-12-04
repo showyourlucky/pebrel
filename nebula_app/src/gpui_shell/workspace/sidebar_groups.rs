@@ -21,6 +21,22 @@ pub(super) enum SidebarGrouping {
 }
 
 impl SidebarGrouping {
+    fn from_setting(mode: nebula_settings::SidebarGroupingMode) -> Self {
+        match mode {
+            nebula_settings::SidebarGroupingMode::None => Self::None,
+            nebula_settings::SidebarGroupingMode::Project => Self::Project,
+            nebula_settings::SidebarGroupingMode::Shell => Self::Shell,
+        }
+    }
+
+    fn as_setting(self) -> nebula_settings::SidebarGroupingMode {
+        match self {
+            Self::None => nebula_settings::SidebarGroupingMode::None,
+            Self::Project => nebula_settings::SidebarGroupingMode::Project,
+            Self::Shell => nebula_settings::SidebarGroupingMode::Shell,
+        }
+    }
+
     fn message(self) -> Message {
         match self {
             Self::None => Message::ChromeTabGroupingNone,
@@ -39,6 +55,22 @@ pub(super) enum SidebarTabOrder {
 }
 
 impl SidebarTabOrder {
+    fn from_setting(mode: nebula_settings::SidebarTabOrderMode) -> Self {
+        match mode {
+            nebula_settings::SidebarTabOrderMode::Created => Self::Created,
+            nebula_settings::SidebarTabOrderMode::Recent => Self::Recent,
+            nebula_settings::SidebarTabOrderMode::Manual => Self::Manual,
+        }
+    }
+
+    fn as_setting(self) -> nebula_settings::SidebarTabOrderMode {
+        match self {
+            Self::Created => nebula_settings::SidebarTabOrderMode::Created,
+            Self::Recent => nebula_settings::SidebarTabOrderMode::Recent,
+            Self::Manual => nebula_settings::SidebarTabOrderMode::Manual,
+        }
+    }
+
     fn message(self) -> Message {
         match self {
             Self::Created => Message::ChromeTabGroupingOrderCreated,
@@ -74,6 +106,89 @@ pub(super) struct SidebarTabLayout {
     trigger_bounds: Rc<Cell<Bounds<Pixels>>>,
 }
 
+impl SidebarTabLayout {
+    pub(super) fn from_runtime(runtime: &nebula_settings::RuntimeSettings) -> Self {
+        let mut layout = Self::default();
+        layout.apply_runtime(runtime);
+        layout
+    }
+
+    /// 热应用已保存的设置，不再写盘；其它设置刷新时保留当前分组的折叠状态。
+    pub(super) fn apply_runtime(&mut self, runtime: &nebula_settings::RuntimeSettings) {
+        let grouping = SidebarGrouping::from_setting(runtime.sidebar_grouping);
+        if self.grouping != grouping {
+            self.collapsed.clear();
+            self.grouping = grouping;
+        }
+        self.order = SidebarTabOrder::from_setting(runtime.sidebar_tab_order);
+    }
+
+    /// 切换侧栏分组模式并同步持久化到用户设置；仅分组语义变化时清空折叠状态。
+    pub(super) fn set_grouping(&mut self, grouping: SidebarGrouping) {
+        if self.grouping != grouping {
+            self.collapsed.clear();
+            self.grouping = grouping;
+        }
+        // 其它窗口可能已改过共享配置，不能拿本窗口的旧值判断是否需要保存。
+        let saved = match nebula_settings::RawSettings::try_load() {
+            Ok(saved) => saved,
+            Err(error) => {
+                log::warn!("读取侧栏分组模式失败，未保存设置: {error}");
+                return;
+            },
+        };
+        let saved_grouping = saved
+            .value("sidebar_grouping")
+            .and_then(nebula_settings::SidebarGroupingMode::from_settings)
+            .unwrap_or_default();
+        // 已保存值相同就不重写文件，避免重复点击触发无谓磁盘写入。
+        if saved_grouping == grouping.as_setting() {
+            return;
+        }
+        if let Err(error) = nebula_settings::persist_keys(&[(
+            "sidebar_grouping",
+            grouping.as_setting().as_str().to_owned(),
+        )]) {
+            log::warn!("保存侧栏分组模式失败: {error}");
+        }
+    }
+
+    /// 切换侧栏排序模式并同步持久化到用户设置。
+    pub(super) fn set_order(&mut self, order: SidebarTabOrder) {
+        self.order = order;
+        // 其它窗口可能已改过共享配置，不能拿本窗口的旧值判断是否需要保存。
+        let saved = match nebula_settings::RawSettings::try_load() {
+            Ok(saved) => saved,
+            Err(error) => {
+                log::warn!("读取侧栏排序模式失败，未保存设置: {error}");
+                return;
+            },
+        };
+        let saved_order = saved
+            .value("sidebar_tab_order")
+            .and_then(nebula_settings::SidebarTabOrderMode::from_settings)
+            .unwrap_or_default();
+        // 已保存值相同就不重写文件，避免连续拖拽反复触发磁盘写入。
+        if saved_order == order.as_setting() {
+            return;
+        }
+        if let Err(error) = nebula_settings::persist_keys(&[(
+            "sidebar_tab_order",
+            order.as_setting().as_str().to_owned(),
+        )]) {
+            log::warn!("保存侧栏排序模式失败: {error}");
+        }
+    }
+
+    pub(super) fn collapsed_keys(&self) -> Vec<String> {
+        self.collapsed.iter().map(TabGroup::to_key).collect()
+    }
+
+    pub(super) fn restore_collapsed_keys(&mut self, keys: &[String]) {
+        self.collapsed = keys.iter().filter_map(|key| TabGroup::from_key(key)).collect();
+    }
+}
+
 #[derive(Clone, Copy)]
 enum MenuCommand {
     Group(SidebarGrouping),
@@ -94,6 +209,45 @@ pub(super) enum TabGroup {
 }
 
 impl TabGroup {
+    fn to_key(&self) -> String {
+        match self {
+            Self::Directory { path, distro: None } => format!("dir:{path}"),
+            Self::Directory { path, distro: Some(distro) } => format!("wsl:{distro}\0{path}"),
+            Self::Host(host) => format!("host:{host}"),
+            Self::Shell(shell) => format!("shell:{shell}"),
+            Self::Agents => "agents".to_owned(),
+            Self::Terminal => "terminal".to_owned(),
+            Self::Files => "files".to_owned(),
+            Self::Settings => "settings".to_owned(),
+        }
+    }
+
+    fn from_key(raw: &str) -> Option<Self> {
+        if let Some(path) = raw.strip_prefix("dir:") {
+            return Some(Self::Directory { path: path.to_owned(), distro: None });
+        }
+        if let Some(rest) = raw.strip_prefix("wsl:") {
+            let (distro, path) = rest.split_once('\0')?;
+            return Some(Self::Directory {
+                path: path.to_owned(),
+                distro: Some(distro.to_owned()),
+            });
+        }
+        if let Some(host) = raw.strip_prefix("host:") {
+            return Some(Self::Host(host.to_owned()));
+        }
+        if let Some(shell) = raw.strip_prefix("shell:") {
+            return Some(Self::Shell(shell.to_owned()));
+        }
+        match raw {
+            "agents" => Some(Self::Agents),
+            "terminal" => Some(Self::Terminal),
+            "files" => Some(Self::Files),
+            "settings" => Some(Self::Settings),
+            _ => None,
+        }
+    }
+
     pub(super) fn label(&self, language: UiLanguage) -> SharedString {
         match self {
             Self::Directory { path, distro } => {
@@ -336,7 +490,7 @@ impl NebulaWorkspace {
             }
             *members[to] = source;
         }
-        self.sidebar_tab_layout.order = SidebarTabOrder::Manual;
+        self.sidebar_tab_layout.set_order(SidebarTabOrder::Manual);
         self.reorder_tabs(order, window, cx);
     }
 
@@ -378,14 +532,11 @@ impl NebulaWorkspace {
     fn apply_sidebar_menu_command(&mut self, command: MenuCommand, cx: &mut Context<Self>) {
         match command {
             MenuCommand::Group(grouping) => {
-                if self.sidebar_tab_layout.grouping != grouping {
-                    self.sidebar_tab_layout.collapsed.clear();
-                    self.sidebar_tab_layout.grouping = grouping;
-                }
+                self.sidebar_tab_layout.set_grouping(grouping);
                 self.tabs_scroll = 0;
             },
             MenuCommand::Order(order) => {
-                self.sidebar_tab_layout.order = order;
+                self.sidebar_tab_layout.set_order(order);
                 self.tabs_scroll = 0;
             },
             MenuCommand::Divider if self.sidebar_tab_layout.grouping == SidebarGrouping::None => {
@@ -608,6 +759,126 @@ impl NebulaWorkspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "gpui-test-support")]
+    #[test]
+    fn sidebar_order_rechecks_saved_mode_without_rewriting_unchanged_settings() {
+        let _settings_lock = crate::gpui_shell::settings_fixture::lock_theme_studio();
+        let _settings_bytes = crate::gpui_shell::settings_fixture::SettingsBytesGuard::capture();
+        nebula_settings::persist_keys(&[("sidebar_tab_order", "created".into())])
+            .expect("准备侧栏排序设置失败");
+        let runtime = nebula_settings::RuntimeSettings::load();
+        let mut first_window = SidebarTabLayout::from_runtime(&runtime);
+        let mut second_window = SidebarTabLayout::from_runtime(&runtime);
+
+        // 两个侧栏各自持有窗口内存，但保存到同一个用户配置文件。
+        first_window.set_order(SidebarTabOrder::Manual);
+        second_window.set_order(SidebarTabOrder::Recent);
+        assert!(first_window.order == SidebarTabOrder::Manual);
+        assert_eq!(
+            nebula_settings::RuntimeSettings::load().sidebar_tab_order,
+            nebula_settings::SidebarTabOrderMode::Recent,
+        );
+
+        // 模拟第一扇窗口再次拖拽，再走字号等无关设置使用的热应用入口。
+        first_window.set_order(SidebarTabOrder::Manual);
+        first_window.apply_runtime(&nebula_settings::RuntimeSettings::load());
+        assert!(first_window.order == SidebarTabOrder::Manual, "热应用不能覆盖刚保存的手动排序");
+
+        // 固定旧修改时间，无须 sleep，就能识别相同模式是否仍然重写了文件。
+        let path = nebula_settings::settings_path();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .expect("打开排序设置文件失败")
+            .set_times(std::fs::FileTimes::new().set_modified(std::time::SystemTime::UNIX_EPOCH))
+            .expect("设置排序文件的测试修改时间失败");
+        let before = std::fs::metadata(&path).and_then(|meta| meta.modified()).unwrap();
+        first_window.set_order(SidebarTabOrder::Manual);
+        let after = std::fs::metadata(&path).and_then(|meta| meta.modified()).unwrap();
+        assert_eq!(before, after, "已保存的模式相同时不得重复写盘");
+    }
+
+    #[cfg(feature = "gpui-test-support")]
+    #[test]
+    fn sidebar_grouping_rechecks_saved_mode_without_rewriting_unchanged_settings() {
+        let _settings_lock = crate::gpui_shell::settings_fixture::lock_theme_studio();
+        let _settings_bytes = crate::gpui_shell::settings_fixture::SettingsBytesGuard::capture();
+        nebula_settings::persist_keys(&[("sidebar_grouping", "project".into())])
+            .expect("准备侧栏分组设置失败");
+        let runtime = nebula_settings::RuntimeSettings::load();
+        let mut first_window = SidebarTabLayout::from_runtime(&runtime);
+        let mut second_window = SidebarTabLayout::from_runtime(&runtime);
+        let collapsed = vec!["dir:/project".to_owned()];
+        first_window.restore_collapsed_keys(&collapsed);
+
+        // 第二扇窗口修改共享分组后，第一扇窗口重新点选当前分组仍须写回磁盘并保留折叠。
+        second_window.set_grouping(SidebarGrouping::Shell);
+        assert_eq!(
+            nebula_settings::RuntimeSettings::load().sidebar_grouping,
+            nebula_settings::SidebarGroupingMode::Shell,
+        );
+        first_window.set_grouping(SidebarGrouping::Project);
+        first_window.apply_runtime(&nebula_settings::RuntimeSettings::load());
+        assert_eq!(first_window.grouping, SidebarGrouping::Project, "热应用不能覆盖刚保存的分组");
+        assert_eq!(first_window.collapsed_keys(), collapsed, "同分组重选不得清空已有折叠状态");
+
+        // 已保存分组相同时不得重复写盘。
+        let path = nebula_settings::settings_path();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .expect("打开分组设置文件失败")
+            .set_times(std::fs::FileTimes::new().set_modified(std::time::SystemTime::UNIX_EPOCH))
+            .expect("设置分组文件的测试修改时间失败");
+        let before = std::fs::metadata(&path).and_then(|meta| meta.modified()).unwrap();
+        first_window.set_grouping(SidebarGrouping::Project);
+        let after = std::fs::metadata(&path).and_then(|meta| meta.modified()).unwrap();
+        assert_eq!(before, after, "已保存的分组相同时不得重复写盘");
+    }
+
+    #[test]
+    fn sidebar_settings_hot_reload_preserves_folds_until_grouping_changes() {
+        let mut runtime =
+            nebula_settings::RuntimeSettings::from_raw(&nebula_settings::RawSettings::from_text(
+                "sidebar_grouping=project\nsidebar_tab_order=manual\n",
+            ));
+        let mut layout = SidebarTabLayout::from_runtime(&runtime);
+        let collapsed = vec!["dir:/project".to_owned()];
+        layout.restore_collapsed_keys(&collapsed);
+
+        // 无关设置及排序改变不能清掉用户手动折叠的项目。
+        runtime.sidebar_width += 1.0;
+        runtime.sidebar_tab_order = nebula_settings::SidebarTabOrderMode::Recent;
+        layout.apply_runtime(&runtime);
+        assert_eq!(layout.grouping, SidebarGrouping::Project);
+        assert!(layout.order == SidebarTabOrder::Recent);
+        assert_eq!(layout.collapsed_keys(), collapsed);
+
+        // 分组语义变为 Shell 后，项目键不应留到下一次切回项目模式。
+        runtime.sidebar_grouping = nebula_settings::SidebarGroupingMode::Shell;
+        layout.apply_runtime(&runtime);
+        assert_eq!(layout.grouping, SidebarGrouping::Shell);
+        assert!(layout.collapsed_keys().is_empty());
+    }
+
+    #[test]
+    fn sidebar_settings_hot_reload_restores_factory_modes() {
+        let runtime =
+            nebula_settings::RuntimeSettings::from_raw(&nebula_settings::RawSettings::from_text(
+                "sidebar_grouping=shell\nsidebar_tab_order=manual\n",
+            ));
+        let mut layout = SidebarTabLayout::from_runtime(&runtime);
+        layout.restore_collapsed_keys(&["shell:PWSH".into()]);
+        let defaults =
+            nebula_settings::RuntimeSettings::from_raw(&nebula_settings::RawSettings::default());
+
+        // 重置后立即应用默认模式，不能等到重建窗口才更新。
+        layout.apply_runtime(&defaults);
+        assert_eq!(layout.grouping, SidebarGrouping::None);
+        assert!(layout.order == SidebarTabOrder::Created);
+        assert!(layout.collapsed_keys().is_empty());
+    }
 
     #[test]
     fn grouped_rows_keep_tab_indices_and_allow_drag_only_within_the_group() {
