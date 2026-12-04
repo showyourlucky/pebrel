@@ -211,6 +211,7 @@ pub(crate) struct WindowRegistry {
     entries: Vec<WindowEntry>,
     runtime_hub: crate::runtime_api::RuntimeHub,
     session_persistence: SessionPersistence,
+    last_output_snapshot: Option<std::time::Instant>,
     quit_pending: bool,
     update_restore_windows: Option<Vec<Option<u64>>>,
     quick_terminal: Option<QuickTerminalWindow>,
@@ -276,6 +277,7 @@ pub(crate) fn initialize(cx: &mut App, runtime_hub: crate::runtime_api::RuntimeH
         entries: Vec::new(),
         runtime_hub,
         session_persistence: SessionPersistence::default(),
+        last_output_snapshot: None,
         quit_pending: false,
         update_restore_windows: None,
         quick_terminal: None,
@@ -1303,10 +1305,18 @@ pub(crate) fn publish_runtime_snapshot_with_current(
 
 pub(crate) fn autosave_tick(cx: &mut App) {
     persist_quick_size(cx);
-    if let Err(error) = save_combined_session(cx, false) {
+    if let Err(error) = save_combined_session_inner(cx, false, true) {
         log::warn!("Session checkpoint: {error}");
         return;
     }
+}
+
+#[cfg(test)]
+fn combined_session(
+    current: Option<(u64, crate::session::Session)>,
+    cx: &mut App,
+) -> Option<crate::session::Session> {
+    combined_session_with_outputs(current.map(|(id, session)| (id, session, None)), false, cx).0
 }
 
 fn combined_session_with_outputs(
@@ -1320,7 +1330,6 @@ fn combined_session_with_outputs(
             >,
         >,
     )>,
-    refresh_outputs: bool,
     collect_outputs: bool,
     cx: &mut App,
 ) -> (
@@ -1355,7 +1364,7 @@ fn combined_session_with_outputs(
                     let ws = workspace.read(cx);
                     let session = ws.snapshot_session(cx);
                     let outputs = if collect_outputs {
-                        ws.snapshot_outputs(refresh_outputs, cx)
+                        ws.snapshot_outputs(cx)
                     } else {
                         std::collections::BTreeMap::new()
                     };
@@ -1380,14 +1389,47 @@ fn combined_session_with_outputs(
 }
 
 fn save_combined_session(cx: &mut App, clean: bool) -> std::io::Result<()> {
-    let (session, outputs) = combined_session_with_outputs(None, clean, true, cx);
-    let has_session = session.is_some();
+    save_combined_session_inner(cx, clean, false)
+}
+
+fn save_combined_session_inner(
+    cx: &mut App,
+    clean: bool,
+    throttle_outputs: bool,
+) -> std::io::Result<()> {
+    /// 1 Hz 自动保存时，若标签结构未变，输出快照按 10 秒节流，避免主线程每秒全量克隆和 JSON 序列化。
+    const OUTPUT_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(10);
+
+    // 必须在 persist_session_snapshot 之前读取，避免 quit_all 首次保存把 quitting 置 true 后被误拦，
+    // 同时拦住随后 on_app_quit 的二次调用与退出途中的窗口关闭回调。
+    let can_save_outputs = !cx.global::<WindowRegistry>().session_persistence.is_quitting()
+        && !crate::platform::session_end::is_pending();
+    let now = std::time::Instant::now();
+    let due_for_outputs = !throttle_outputs
+        || cx
+            .global::<WindowRegistry>()
+            .last_output_snapshot
+            .is_none_or(|last| now.saturating_duration_since(last) >= OUTPUT_CHECKPOINT_INTERVAL);
+    let collect_now = can_save_outputs && due_for_outputs;
+    let rev_before = cx.global::<WindowRegistry>().session_persistence.latest_revision();
+
+    let (session, mut outputs) = combined_session_with_outputs(None, collect_now, cx);
+    let has_non_empty_tabs = session.as_ref().is_some_and(|s| !s.tabs.is_empty());
+    let layout_hash = session.as_ref().map(crate::session::Session::output_layout_hash).unwrap_or(0);
     let reason = if clean { SaveReason::Quit } else { SaveReason::Checkpoint };
     persist_session_snapshot(session, reason, cx)?;
+
     // 最后一个窗口注销后 `on_app_quit` 仍会调用此处且 `session == None`，
-    // `session_persistence` 会保留关窗快照，此处不得用空 `outputs` 误删刚落盘的 `session-output.json`。
-    if has_session {
-        crate::session::output_snapshot::save(outputs);
+    // 系统关机/注销或已进入退出流程时 `session_persistence` 也会保留最后完整快照；
+    // 若 1 Hz 节流期间标签结构发生了变化，则立即补采一次以保证两份快照下标严格对齐。
+    let session_changed =
+        cx.global::<WindowRegistry>().session_persistence.latest_revision() != rev_before;
+    if has_non_empty_tabs && can_save_outputs && (collect_now || session_changed) {
+        if !collect_now {
+            outputs = combined_session_with_outputs(None, true, cx).1;
+        }
+        cx.global_mut::<WindowRegistry>().last_output_snapshot = Some(now);
+        crate::session::output_snapshot::save(outputs, layout_hash);
     }
     Ok(())
 }
@@ -1451,17 +1493,20 @@ fn save_current_window_session_inner(
     }) {
         return Ok(());
     }
-    let save_outputs = current_outputs.is_some();
+    let can_save_outputs = current_outputs.is_some()
+        && !cx.global::<WindowRegistry>().session_persistence.is_quitting()
+        && !crate::platform::session_end::is_pending();
     session.window = Some(startup_geometry::capture_window(window, cx));
     let (session, outputs) = combined_session_with_outputs(
         Some((runtime_window_id, session, current_outputs)),
-        save_outputs,
-        save_outputs,
+        can_save_outputs,
         cx,
     );
+    let layout_hash = session.as_ref().map(crate::session::Session::output_layout_hash).unwrap_or(0);
     persist_session_snapshot(session, reason, cx)?;
-    if save_outputs {
-        crate::session::output_snapshot::save(outputs);
+    if can_save_outputs {
+        cx.global_mut::<WindowRegistry>().last_output_snapshot = Some(std::time::Instant::now());
+        crate::session::output_snapshot::save(outputs, layout_hash);
     }
     Ok(())
 }
@@ -1555,7 +1600,9 @@ pub(crate) fn close_empty_workspace_window(
     });
     unregister(runtime_window_id, cx);
     if regular {
-        let (session, outputs) = combined_session_with_outputs(None, true, true, cx);
+        let can_save_outputs = !cx.global::<WindowRegistry>().session_persistence.is_quitting()
+            && !crate::platform::session_end::is_pending();
+        let (session, outputs) = combined_session_with_outputs(None, can_save_outputs, cx);
         let reason =
             if session.is_some() { SaveReason::TabsClosed } else { SaveReason::WindowClose };
         let session = session.unwrap_or_else(|| {
@@ -1563,10 +1610,19 @@ pub(crate) fn close_empty_workspace_window(
             session.window = Some(startup_geometry::capture_window(window, cx));
             session
         });
-        if let Err(error) = persist_session_snapshot(Some(session), reason, cx) {
-            log::warn!("Could not save empty workspace: {error}");
+        let layout_hash = session.output_layout_hash();
+        let saved_ok = match persist_session_snapshot(Some(session), reason, cx) {
+            Ok(()) => true,
+            Err(error) => {
+                log::warn!("Could not save empty workspace: {error}");
+                false
+            },
+        };
+        if saved_ok && can_save_outputs {
+            cx.global_mut::<WindowRegistry>().last_output_snapshot =
+                Some(std::time::Instant::now());
+            crate::session::output_snapshot::save(outputs, layout_hash);
         }
-        crate::session::output_snapshot::save(outputs);
     }
     window.remove_window();
 }

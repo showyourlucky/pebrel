@@ -10,7 +10,7 @@ impl Grid<Cell> {
         let existing = self.history_size();
         let available = self.max_scroll_limit - existing;
         let keep = rows.len().min(self.max_scroll_limit);
-        if keep == 0 || available == 0 {
+        if columns == 0 || keep == 0 || available == 0 {
             return;
         }
         let lines = self.screen_lines();
@@ -20,7 +20,8 @@ impl Grid<Cell> {
         let skip = rows.len() - keep;
         for (index, cells) in rows.into_iter().skip(skip).enumerate() {
             let mut row = Row::new(columns);
-            for (column, cell) in cells.into_iter().enumerate() {
+            // 防御反序列化自外部磁盘快照的异常行宽，避免越界 panic 阻断启动。
+            for (column, cell) in cells.into_iter().take(columns).enumerate() {
                 row[Column(column)] = cell;
             }
             history.raw[Line(index as i32 - keep as i32)] = row;

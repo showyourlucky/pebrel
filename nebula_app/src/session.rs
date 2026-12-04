@@ -300,6 +300,13 @@ pub struct Session {
     /// 代价只是多一条提示，所以不值得为它单开一个版本号。
     #[serde(default)]
     pub clean_exit: bool,
+    /// 多窗口更新拆分后，记录本窗口首个标签在全局 `session-output.json` 中的起始下标偏移，
+    /// 避免各窗口都从 0 开始查键导致历史输出串台。普通快照保持为 `None` 不落盘。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tab_offset: Option<usize>,
+    /// 多窗口更新拆分后，透传合并会话的标签/分屏结构指纹，供各窗口校验 `session-output.json`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_layout_hash: Option<u64>,
 }
 
 impl Session {
@@ -312,7 +319,85 @@ impl Session {
             window: None,
             window_layout: Vec::new(),
             clean_exit: false,
+            output_tab_offset: None,
+            output_layout_hash: None,
         }
+    }
+
+    /// 计算与 `(tab_ix, pane_ix)` 键顺序对应的会话结构指纹，
+    /// 用于在两次写盘之间发生崩溃时拦截 `session.json` 与 `session-output.json` 的错位串台。
+    pub(crate) fn output_layout_hash(&self) -> u64 {
+        if let Some(hash) = self.output_layout_hash {
+            return hash;
+        }
+        let mut h: u64 = 0xcbf29ce484222325;
+        let mut mix = |bytes: &[u8]| {
+            for &b in bytes {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x100000001b3);
+            }
+            h ^= 0xff;
+            h = h.wrapping_mul(0x100000001b3);
+        };
+        let mix_launch = |launch: Option<&LaunchSession>, mix: &mut dyn FnMut(&[u8])| {
+            match launch {
+                None | Some(LaunchSession::Default) => mix(&[0]),
+                Some(LaunchSession::Shell { name, program, args }) => {
+                    mix(&[1]);
+                    mix(name.as_bytes());
+                    mix(program.as_bytes());
+                    for arg in args {
+                        mix(arg.as_bytes());
+                    }
+                },
+                Some(LaunchSession::Command { name, program, args }) => {
+                    mix(&[2]);
+                    mix(name.as_bytes());
+                    mix(program.as_bytes());
+                    for arg in args {
+                        mix(arg.as_bytes());
+                    }
+                },
+                Some(LaunchSession::Profile { name, command, args, cwd, shell_id }) => {
+                    mix(&[3]);
+                    mix(name.as_bytes());
+                    mix(command.as_bytes());
+                    for arg in args {
+                        mix(arg.as_bytes());
+                    }
+                    mix(cwd.as_deref().unwrap_or("").as_bytes());
+                    mix(shell_id.as_deref().unwrap_or("").as_bytes());
+                },
+                Some(LaunchSession::Ssh { host }) => {
+                    mix(&[4]);
+                    mix(host.as_bytes());
+                },
+                Some(LaunchSession::Serial { destination }) => {
+                    mix(&[5]);
+                    mix(destination.as_bytes());
+                },
+            }
+        };
+        mix(&(self.tabs.len() as u64).to_le_bytes());
+        for tab in &self.tabs {
+            mix(tab.custom_name.as_deref().unwrap_or("").as_bytes());
+            mix_launch(tab.launch.as_ref(), &mut mix);
+            if let Some(layout) = &tab.layout {
+                let leaves = layout.leaves();
+                mix(&(leaves.len() as u64).to_le_bytes());
+                for leaf in leaves {
+                    if let LayoutSession::Pane { cwd, custom_name, launch, .. } = leaf {
+                        mix(cwd.as_bytes());
+                        mix(custom_name.as_deref().unwrap_or("").as_bytes());
+                        mix_launch(launch.as_ref(), &mut mix);
+                    }
+                }
+            } else {
+                mix(&1u64.to_le_bytes());
+                mix(tab.cwd.as_bytes());
+            }
+        }
+        h
     }
 }
 

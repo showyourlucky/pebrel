@@ -126,6 +126,14 @@ impl<T> Term<T> {
         if self.mode.contains(TermMode::ALT_SCREEN) || self.columns() == 0 {
             return None;
         }
+        // Windows 冷启动后，恢复的历史在收到 ESC[3J / OSC 133 或 800ms 兜底刷出前暂存于
+        // `pty_startup.scrollback`。若此时新 Shell 已打印横幅/提示符，仍须优先保留暂存的旧历史，
+        // 避免提前保存或关窗时用这几行新提示符覆盖整份旧历史。
+        if let Some(pending) =
+            self.pty_startup.scrollback.as_ref().filter(|pending| !pending.is_empty())
+        {
+            return Some(pending.clone());
+        }
         let blank = Cell::default();
         let last_non_empty = (0..self.screen_lines())
             .rev()
@@ -133,25 +141,10 @@ impl<T> Term<T> {
         let end_exclusive = match last_non_empty {
             Some(row_ix) => (row_ix + 1) as i32,
             None if self.grid.history_size() > 0 => 0,
-            None => {
-                return self
-                    .pty_startup
-                    .scrollback
-                    .as_ref()
-                    .filter(|pending| !pending.is_empty())
-                    .cloned();
-            },
+            None => return None,
         };
         let snapshot = self.capture_rows(self.grid.topmost_line().0, end_exclusive, max_bytes);
-        if snapshot.is_empty() {
-            return self
-                .pty_startup
-                .scrollback
-                .as_ref()
-                .filter(|pending| !pending.is_empty())
-                .cloned();
-        }
-        Some(snapshot)
+        (!snapshot.is_empty()).then_some(snapshot)
     }
 
     fn capture_rows(&self, top: i32, end_exclusive: i32, max_bytes: usize) -> Scrollback {
@@ -314,12 +307,28 @@ mod tests {
         target.seed_scrollback(decoded);
         // 即使尚未收到 ConPTY 清屏或 OSC 133，立即抓屏也不能丢掉待安装的快照。
         assert!(target.capture_screen_scrollback(64 * 1024).is_some());
+        // 即使新 Shell 在 800ms 兜底刷出前已经打印了首行横幅/提示符，抓屏也不能覆盖掉待安装的旧历史。
+        parser.advance(&mut target, b"C:\\>");
+        let preserved = target
+            .capture_screen_scrollback(64 * 1024)
+            .expect("pending scrollback must survive early shell banner");
+        assert_eq!(preserved.rows.len(), 2);
         // 兜底刷出应把历史写入回滚区（不依赖 ESC[3J / OSC 133）。
         target.flush_pending_scrollback();
         assert_eq!(target.history_size(), 2);
         let restored = target
             .bounds_to_string(Point::new(Line(-2), Column(0)), Point::new(Line(-1), Column(23)));
         assert_eq!(restored, "line-1\nline-2 中文");
+
+        // 畸形快照（columns=0 或行宽超限）必须安全跳过/截断，不得 panic 阻断启动。
+        let malformed_zero = Scrollback { columns: 0, rows: vec![vec![Cell::default()]], truncated: false };
+        target.install_scrollback(malformed_zero);
+        let malformed_wide = Scrollback {
+            columns: 2,
+            rows: vec![vec![Cell { c: 'a', ..Cell::default() }; 5]],
+            truncated: false,
+        };
+        target.install_scrollback(malformed_wide);
 
         // 备用屏（如 vim / htop）直接跳过捕获。
         parser.advance(&mut source, b"\x1b[?1049hfullscreen tui");

@@ -36,4 +36,20 @@ impl<T> Term<T> {
         self.install_scrollback(snapshot);
         true
     }
+
+    /// 当前是否仍有等待 ConPTY 启动清屏/提示符后才安装的恢复历史。
+    pub fn has_pending_scrollback(&self) -> bool {
+        self.pty_startup.scrollback.is_some()
+    }
+
+    /// 当前主屏或回滚区是否已收到可见输出（用于判断慢启动 Shell 是否已开始吐出首帧内容）。
+    pub fn has_visible_screen_output(&self) -> bool {
+        use super::{Cell, Dimensions as _, Line};
+        if self.grid.history_size() > 0 {
+            return true;
+        }
+        let blank = Cell::default();
+        (0..self.screen_lines())
+            .any(|row_ix| self.grid[Line(row_ix as i32)][..].iter().any(|cell| *cell != blank))
+    }
 }

@@ -38,7 +38,7 @@ impl TerminalView {
         pane_id: u64,
         spawn_grid: (u16, u16),
         launch: TerminalLaunch,
-        scrollback: Option<&mut Option<nebula_terminal::term::grid_content::Scrollback>>,
+        mut scrollback: Option<&mut Option<nebula_terminal::term::grid_content::Scrollback>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -208,8 +208,12 @@ impl TerminalView {
                 } else {
                     crate::runtime_exec::PaneExecContext::from_pty_options(&options)
                 };
-                let spawned =
-                    session::spawn_with_scrollback(initial, term_config, options, scrollback);
+                let spawned = session::spawn_with_scrollback(
+                    initial,
+                    term_config,
+                    options,
+                    scrollback.as_deref_mut(),
+                );
                 if spawned.is_ok()
                     && let Some(cwd) = history_cwd
                 {
@@ -259,6 +263,10 @@ impl TerminalView {
         let is_ssh = ssh_destination.is_some();
         let (session, error) = match spawned {
             Ok((session, rx, stage_rx)) => {
+                // SSH / 串口分支未走 `spawn_with_scrollback`，在此统一补装待恢复的滚动历史。
+                if let Some(pending) = scrollback.and_then(Option::take) {
+                    session.term.lock().seed_scrollback(pending);
+                }
                 // 新会话欢迎屏（设置 fetch=1，旧壳 fastfetch 同一入口）：
                 // 命令先进 conhost 输入队列，shell 出提示符即执行。宽度按
                 // 出生网格裁定双列/堆叠版式；bash/WSL id 走 fastfetch 回退
@@ -475,7 +483,6 @@ impl TerminalView {
             last_output_frame: None,
             sleep_idle_since: std::time::Instant::now(),
             power_shell_sleep_epoch: None,
-            screen_history_cache: std::cell::RefCell::default(),
             output_trailing_frame: None,
             _cursor_blink_subscriptions: cursor_blink_subscriptions,
             default_cursor_style,
@@ -511,18 +518,45 @@ impl TerminalView {
         }
         #[cfg(windows)]
         if had_scrollback {
-            // 兜底：若目标 Shell 启动时不发 `ESC[3J` 也不发 OSC 133，等待 ConPTY 初始清屏
-            // 窗口过去后主动将暂存的恢复历史刷入回滚区并触发重绘。
+            // 兜底：若目标 Shell 启动时不发 `ESC[3J` 也不发 OSC 133，等收到首帧可见输出后再
+            // 留出 300ms 稳定窗口刷入回滚区，避免慢启动 PowerShell / WSL 晚到的初始 `ESC[3J]`
+            // 清掉刚恢复的历史；若 4 秒内始终无输出（如静默串口）则强制兜底刷出。
             let executor = cx.background_executor().clone();
             cx.spawn(async move |this, cx| {
-                executor.timer(std::time::Duration::from_millis(800)).await;
-                let _ = this.update(cx, |view, cx| {
-                    if let Some(session) = &view.session
-                        && session.term.lock().flush_pending_scrollback()
-                    {
-                        cx.notify();
+                const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+                const AFTER_FIRST_OUTPUT: std::time::Duration =
+                    std::time::Duration::from_millis(300);
+                const MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(4);
+                let started = std::time::Instant::now();
+                let mut first_output_at: Option<std::time::Instant> = None;
+                loop {
+                    executor.timer(POLL_INTERVAL).await;
+                    let mut should_continue = false;
+                    let updated = this.update(cx, |view, cx| {
+                        let Some(session) = &view.session else { return };
+                        let mut term = session.term.lock();
+                        if !term.has_pending_scrollback() {
+                            return;
+                        }
+                        let now = std::time::Instant::now();
+                        if first_output_at.is_none() && term.has_visible_screen_output() {
+                            first_output_at = Some(now);
+                        }
+                        let ready = first_output_at.is_some_and(|at| {
+                            now.saturating_duration_since(at) >= AFTER_FIRST_OUTPUT
+                        }) || now.saturating_duration_since(started) >= MAX_WAIT;
+                        if ready {
+                            if term.flush_pending_scrollback() {
+                                cx.notify();
+                            }
+                        } else {
+                            should_continue = true;
+                        }
+                    });
+                    if updated.is_err() || !should_continue {
+                        break;
                     }
-                });
+                }
             })
             .detach();
         }

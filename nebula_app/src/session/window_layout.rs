@@ -73,15 +73,23 @@ impl Session {
                 "Invalid saved window boundaries",
             ));
         }
+        let multi_window = self.window_layout.len() > 1;
+        let combined_layout_hash = multi_window.then(|| self.output_layout_hash());
         let mut tabs = self.tabs.into_iter();
         let mut windows = Vec::new();
         let mut active = None;
+        let mut tab_offset = 0usize;
         for layout in self.window_layout {
             let mut window =
                 Session::new(layout.active_tab, tabs.by_ref().take(layout.tab_count).collect());
             window.boot_attempts = self.boot_attempts;
             window.clean_exit = self.clean_exit;
             window.window = layout.window;
+            if tab_offset > 0 {
+                window.output_tab_offset = Some(tab_offset);
+            }
+            window.output_layout_hash = combined_layout_hash;
+            tab_offset = tab_offset.saturating_add(layout.tab_count);
             if layout.active {
                 active = Some(window);
             } else {
@@ -137,8 +145,8 @@ mod tests {
 
     #[test]
     fn saved_workspace_retains_window_boundaries_and_active_tabs_for_update() {
-        let first = window(&["/first", "/second"], 1);
-        let second = window(&["/third"], 0);
+        let mut first = window(&["/first", "/second"], 1);
+        let mut second = window(&["/third"], 0);
         let combined = combine_sessions([(true, first.clone()), (false, second.clone())]).unwrap();
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("session.json");
@@ -146,6 +154,10 @@ mod tests {
         let loaded = crate::session::load_from(&path).unwrap();
         assert_eq!(loaded.tabs.len(), 3, "the flat workspace remains compatible");
         assert_eq!(loaded.active_tab, 1);
+        let expected_hash = loaded.output_layout_hash();
+        first.output_layout_hash = Some(expected_hash);
+        second.output_tab_offset = Some(2);
+        second.output_layout_hash = Some(expected_hash);
         assert_eq!(loaded.into_update_windows().unwrap(), vec![second, first]);
     }
 

@@ -37,6 +37,14 @@ impl SessionPersistence {
         self.saved.is_some() && self.saved == self.latest
     }
 
+    pub(super) fn is_quitting(&self) -> bool {
+        self.quitting
+    }
+
+    pub(super) fn latest_revision(&self) -> u64 {
+        self.latest_revision
+    }
+
     #[cfg(test)]
     pub(super) fn ordinary_for_test() -> Self {
         Self { isolated: false, ..Self::default() }

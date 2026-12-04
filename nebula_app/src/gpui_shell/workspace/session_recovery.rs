@@ -19,7 +19,7 @@ impl NebulaWorkspace {
         cx: &mut App,
     ) -> std::io::Result<()> {
         let session = self.snapshot_session(cx);
-        let outputs = self.snapshot_outputs(true, cx);
+        let outputs = self.snapshot_outputs(cx);
         windowing::save_current_window_session_with_outputs(
             self.runtime_window_id,
             session,
@@ -49,9 +49,17 @@ impl NebulaWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let mut saved_outputs = crate::session::output_snapshot::load();
-        let restored =
-            self.restore_session_tabs(session, resume_ai, Some(&mut saved_outputs), window, cx) > 0;
+        let mut saved_outputs =
+            crate::session::output_snapshot::load(session.output_layout_hash());
+        let tab_offset = session.output_tab_offset.unwrap_or(0);
+        let restored = self.restore_session_tabs(
+            session,
+            tab_offset,
+            resume_ai,
+            Some(&mut saved_outputs),
+            window,
+            cx,
+        ) > 0;
         if restored {
             self.active = session.active_tab.min(self.tabs.len().saturating_sub(1));
             self.focus_active(window, cx);
@@ -62,6 +70,7 @@ impl NebulaWorkspace {
     fn restore_session_tabs(
         &mut self,
         session: &crate::session::Session,
+        tab_offset: usize,
         resume_ai: bool,
         mut saved_outputs: Option<&mut BTreeMap<String, Scrollback>>,
         window: &mut Window,
@@ -77,7 +86,7 @@ impl NebulaWorkspace {
                 let stagger = (*index != active_tab).then_some(&mut slots);
                 self.restore_tab_with_stagger(
                     tab,
-                    *index,
+                    tab_offset.saturating_add(*index),
                     resume_ai,
                     self.tabs.len(),
                     stagger,
@@ -121,9 +130,16 @@ impl NebulaWorkspace {
         }
         let crashed = crate::session::was_crash(&session);
         crate::session::mark_boot_attempt(&mut session);
-        let mut saved_outputs = crate::session::output_snapshot::load();
-        let restored =
-            self.restore_session_tabs(&session, resume_ai, Some(&mut saved_outputs), window, cx);
+        let mut saved_outputs =
+            crate::session::output_snapshot::load(session.output_layout_hash());
+        let restored = self.restore_session_tabs(
+            &session,
+            0,
+            resume_ai,
+            Some(&mut saved_outputs),
+            window,
+            cx,
+        );
         if restored == 0 {
             return false;
         }
@@ -413,11 +429,7 @@ impl NebulaWorkspace {
     }
 
     /// 按与 `snapshot_session` 一致的标签与分屏顺序采集本窗口各 pane 的静态输出快照。
-    pub(crate) fn snapshot_outputs(
-        &self,
-        refresh: bool,
-        cx: &App,
-    ) -> BTreeMap<(usize, usize), Scrollback> {
+    pub(crate) fn snapshot_outputs(&self, cx: &App) -> BTreeMap<(usize, usize), Scrollback> {
         let mut out = BTreeMap::new();
         let mut tab_out = 0usize;
         for tab in &self.tabs {
@@ -431,7 +443,7 @@ impl NebulaWorkspace {
             let WorkspaceTab::Terminal { panes, tree, .. } = tab else { continue };
             for (pane_ix, id) in tree.leaves().into_iter().enumerate() {
                 if let Some(pane) = panes.iter().find(|pane| pane.id == id)
-                    && let Some(scrollback) = pane.view.read(cx).capture_screen_scrollback(refresh)
+                    && let Some(scrollback) = pane.view.read(cx).capture_screen_scrollback()
                 {
                     out.insert((tab_out, pane_ix), scrollback);
                 }
