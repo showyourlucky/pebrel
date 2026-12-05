@@ -153,6 +153,8 @@ pebrel ctl subscribe --since <REVISION>
 
 休眠中的本地标签仍保有 `tab_id`，快照的 `kind` 为 `sleeping`，且 `panes` 为空。
 唤醒后会以新的 Pane ID 启动 Shell；旧 Pane ID 不会复用。
+`tab.focus` 对休眠标签先唤醒再聚焦，返回时该标签已恢复为带 Pane 的可用终端；
+其中新的 Pane ID 通过随后的 `runtime.snapshot` 事件下发。
 
 Pane ID 当前在 Window 内稳定，而不是进程内全局唯一。存在多个 Window 时，应同时传
 `window_id` 与 `pane_id`；省略 Window 且目标不唯一会得到 `ambiguous_target`，不会猜测。

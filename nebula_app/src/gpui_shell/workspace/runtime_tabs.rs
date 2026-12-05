@@ -74,6 +74,9 @@ impl NebulaWorkspace {
             Request::Focus { tab_id } => {
                 let index = self.runtime_tab_index(tab_id)?;
                 self.activate_tab(index, window, cx);
+                // 休眠标签没有 pane：Runtime API 的 focus 保持「返回可用终端」的语义，
+                // 先唤醒再回报，避免调用方拿到空 panes 的标签后无处发送输入。
+                self.wake_tab(index, window, cx);
                 self.runtime_result(json!({"window_id": window_id, "tab_id": tab_id}), window, cx)
             },
             Request::Open { path } => {

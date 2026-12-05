@@ -253,6 +253,9 @@ pub struct TabSession {
     /// v4: focused leaf as a depth-first index into `layout`.
     #[serde(default)]
     pub active_pane: usize,
+    /// 关闭或重启前该标签是否处于休眠状态；冷恢复时保持休眠，待用户点击后再唤醒。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sleeping: bool,
     /// 无分组侧栏模式下，该标签下方是否显示自定义分割线。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sidebar_divider: bool,
@@ -268,6 +271,7 @@ impl TabSession {
             launch: None,
             layout: None,
             active_pane: 0,
+            sleeping: false,
             sidebar_divider: false,
         }
     }
@@ -589,6 +593,24 @@ mod tests {
         let json = serde_json::to_string(&session).unwrap();
         let restored: Session = serde_json::from_str(&json).unwrap();
         assert_eq!(restored, session);
+    }
+
+    /// 休眠标志必须能跨重启往返：旧文件没有该字段时读成 false，
+    /// 运行中的标签不写这个键，避免会话文件无谓膨胀。
+    #[test]
+    fn per_tab_sleeping_flag_round_trips_and_defaults_to_running() {
+        let tab = TabSession::single("D:/work".into(), None, None);
+        let running = serde_json::to_value(&tab).unwrap();
+        assert!(running.get("sleeping").is_none(), "运行中的标签不写休眠键");
+
+        let mut sleeping = tab;
+        sleeping.sleeping = true;
+        let json = serde_json::to_string(&sleeping).unwrap();
+        let restored: TabSession = serde_json::from_str(&json).unwrap();
+        assert!(restored.sleeping, "读不回来就等于重启时强行唤醒休眠标签");
+
+        let legacy: TabSession = serde_json::from_str(r#"{"cwd":"D:/work"}"#).unwrap();
+        assert!(!legacy.sleeping, "旧会话没有这个字段，按运行态处理");
     }
 
     #[test]

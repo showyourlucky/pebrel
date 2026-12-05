@@ -173,6 +173,23 @@ mod tests {
         assert_eq!(loaded.into_update_windows().unwrap(), vec![second, first]);
     }
 
+    /// 多窗口保存是把各窗口 tabs 直接拼接，逐标签的休眠标志必须原样带过去；
+    /// 否则一个窗口的「运行态」会覆盖另一个窗口的休眠态。
+    #[test]
+    fn combined_windows_keep_each_tabs_sleeping_flag() {
+        let mut sleeping = window(&["/sleeping"], 0);
+        sleeping.tabs[0].sleeping = true;
+        let combined =
+            combine_sessions([(false, sleeping), (true, window(&["/running"], 0))]).unwrap();
+        assert!(combined.tabs[0].sleeping);
+        assert!(!combined.tabs[1].sleeping);
+
+        let json = serde_json::to_string(&combined).unwrap();
+        let restored: Session = serde_json::from_str(&json).unwrap();
+        assert!(restored.tabs[0].sleeping, "落盘后仍要保留休眠归属");
+        assert!(!restored.tabs[1].sleeping);
+    }
+
     #[test]
     fn moving_tabs_between_windows_changes_the_snapshot_even_if_flat_tabs_match() {
         let before = combine_sessions([

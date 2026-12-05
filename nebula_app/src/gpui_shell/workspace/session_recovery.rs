@@ -205,8 +205,63 @@ impl NebulaWorkspace {
         // v4 的 Shell/Profile/Ssh 必须原样用于首 Pane，不能再次读取当前默认。
         let saved_launch = tab.launch.clone().unwrap_or(LaunchSession::Default);
         let grid = self.initial_grid;
+        let leaves = layout.leaves();
+        // 关闭/重启前处于休眠状态的单 pane 本地标签：冷恢复时继续保持休眠，不直接拉起 PTY，
+        // 并将磁盘恢复的历史输出挂在 `SleepingTab.history` 上，待用户点击唤醒时一并恢复。
+        if tab.sleeping
+            && saved_outputs.is_some()
+            && let [LayoutSession::Pane { cwd, launch, custom_name, .. }] = leaves.as_slice()
+            && let Some(local_cwd) = crate::session::valid_dir(cwd)
+        {
+            let mut launch_session = launch.clone().unwrap_or_else(|| saved_launch.clone());
+            if matches!(launch_session, LaunchSession::Default) {
+                launch_session = super::shell_launch::configured_local_launch(cx);
+            }
+            let history = saved_outputs.as_deref_mut().and_then(|map| {
+                let mut scrollback =
+                    map.remove(&crate::session::output_snapshot::pane_key(tab_index, 0))?;
+                let notice = crate::gpui_shell::config::ui_language(cx)
+                    .text(Message::SessionRestoredHistoryNotice);
+                scrollback.append_notice_line(notice);
+                Some(scrollback)
+            });
+            let pane_name = custom_name.as_deref().and_then(rename::normalized_name);
+            let title = tab
+                .custom_name
+                .clone()
+                .or_else(|| pane_name.clone())
+                .or_else(|| {
+                    local_cwd
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .filter(|name| !name.is_empty())
+                })
+                .unwrap_or_else(|| cwd.clone());
+            let saved = hibernation::SleepingTab::restored(
+                title,
+                local_cwd,
+                launch_session,
+                grid,
+                history,
+                pane_name,
+                cx,
+            );
+            self.insert_tab_at(
+                at,
+                WorkspaceTab::Sleeping(Box::new(saved)),
+                TabMeta {
+                    custom_name: tab.custom_name.clone(),
+                    color: tab.color,
+                    shell_tag: Self::launch_shell_tag(&saved_launch),
+                    launch: Some(saved_launch),
+                    sidebar_divider: tab.sidebar_divider,
+                    ..TabMeta::default()
+                },
+            );
+            return true;
+        }
         let mut panes: Vec<TerminalPane> = Vec::new();
-        for (index, leaf) in layout.leaves().into_iter().enumerate() {
+        for (index, leaf) in leaves.into_iter().enumerate() {
             let LayoutSession::Pane { cwd, agent, launch, custom_name } = leaf else { continue };
             let mut launch_session = launch.clone().unwrap_or_else(|| {
                 if index == 0 {
@@ -239,12 +294,8 @@ impl NebulaWorkspace {
             let mut initial_scrollback = saved_outputs.as_deref_mut().and_then(|map| {
                 let mut scrollback =
                     map.remove(&crate::session::output_snapshot::pane_key(tab_index, index))?;
-                let notice = match crate::gpui_shell::config::ui_language(cx) {
-                    crate::i18n::UiLanguage::ZhCn => {
-                        "── 以上为上次会话恢复的历史输出（下方为新终端） ──"
-                    },
-                    _ => "── Restored history from previous session (new shell below) ──",
-                };
+                let notice = crate::gpui_shell::config::ui_language(cx)
+                    .text(Message::SessionRestoredHistoryNotice);
                 scrollback.append_notice_line(notice);
                 Some(scrollback)
             });
@@ -329,9 +380,12 @@ impl NebulaWorkspace {
 
     /// 导出整个窗口为工作区文件（旧壳 `export_workspace(None)`）。
     pub(super) fn export_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let export = self.snapshot_session(cx);
+        let mut export = self.snapshot_session(cx);
         if export.tabs.is_empty() {
             return;
+        }
+        for tab in &mut export.tabs {
+            tab.sleeping = false;
         }
         self.prompt_save_workspace(export, "workspace", window, cx);
     }
@@ -343,7 +397,8 @@ impl NebulaWorkspace {
         let session = self.snapshot_session(cx);
         // snapshot 只收终端标签，所以下标要按「第几个可导出标签」重算。
         let exportable_before = self.tabs.iter().take(ix).filter(|tab| tab.is_terminal()).count();
-        let Some(tab) = session.tabs.get(exportable_before).cloned() else { return };
+        let Some(mut tab) = session.tabs.get(exportable_before).cloned() else { return };
+        tab.sleeping = false;
         let stem = tab
             .custom_name
             .clone()
@@ -426,6 +481,7 @@ impl NebulaWorkspace {
                 launch: Some(launch),
                 layout: Some(layout),
                 active_pane,
+                sleeping: false,
                 sidebar_divider: meta.sidebar_divider,
             });
         }
@@ -553,6 +609,7 @@ mod cold_start_tests {
                     launch: Some(launch),
                 }),
                 active_pane: 0,
+                sleeping: false,
                 sidebar_divider: false,
             }
         };
@@ -640,3 +697,6 @@ mod cold_start_tests {
         assert!(submitted_text(&receivers[2]).is_empty());
     }
 }
+
+#[cfg(all(test, feature = "gpui-test-support"))]
+mod sleeping_restore_tests;

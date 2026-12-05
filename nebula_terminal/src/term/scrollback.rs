@@ -69,13 +69,23 @@ impl Scrollback {
 
 impl<T> Term<T> {
     /// The start of the live prompt is the last row excluded from the snapshot.
-    fn scrollback_cutoff(&self) -> Option<i32> {
+    /// 空提示符边界的唯一实现：`Ok` 是快照结束行，`Err` 是拒绝这条边界的稳定标识。
+    ///
+    /// 快照裁剪（`scrollback_cutoff`）和休眠诊断（`sleep_block_reason`）都只走这里，
+    /// 避免同一套判定被抄成两份、日后改一处漏一处导致日志与实际结果互相矛盾。
+    fn prompt_cutoff(&self) -> Result<i32, &'static str> {
         if self.reading.prompt_edited {
-            return None;
+            return Err("prompt_edited");
         }
-        let prompt = self.nebula_prompt_input_point()?;
+        let Some(prompt) = self.nebula_prompt_input_point() else {
+            return Err(if !self.reading.prompt_active {
+                "prompt_inactive"
+            } else {
+                "missing_osc_133_b"
+            });
+        };
         if self.mode.intersects(TermMode::ALT_SCREEN | TermMode::VI) {
-            return None;
+            return Err("alt_screen_or_vi");
         }
         let input_cursor = &self.grid.cursor;
         let insertion_column = if input_cursor.input_needs_wrap {
@@ -84,7 +94,7 @@ impl<T> Term<T> {
             input_cursor.point.column.0
         };
         if input_cursor.point.line != prompt.line || insertion_column != prompt.column.0 {
-            return None;
+            return Err("cursor_not_at_prompt_start");
         }
         // Moving the cursor back to the start of an unsubmitted buffer does not
         // make it empty. Refuse any visible input to the right of the boundary.
@@ -92,22 +102,34 @@ impl<T> Term<T> {
             .iter()
             .any(|cell| cell.c != ' ' || cell.zerowidth().is_some())
         {
-            return None;
+            return Err("trailing_visible_cells");
         }
+        let Some(last_prompt) = self.reading.prompt_marks.back().copied() else {
+            return Err("missing_osc_133_a");
+        };
         let top = self.grid.topmost_line().0;
-        let last_prompt = self.reading.prompt_marks.back().copied()?;
         let before_prompt = i32::try_from(
             last_prompt as i64 - self.grid.scrolled_out() as i64 - self.grid.history_size() as i64,
         )
-        .ok()?;
+        .map_err(|_| "prompt_line_overflow")?;
         if before_prompt > prompt.line.0 || before_prompt < top {
-            return None;
+            return Err("prompt_mark_out_of_range");
         }
-        Some(before_prompt)
+        Ok(before_prompt)
+    }
+
+    /// The start of the live prompt is the last row excluded from the snapshot.
+    fn scrollback_cutoff(&self) -> Option<i32> {
+        self.prompt_cutoff().ok()
     }
 
     pub fn at_unedited_prompt(&self) -> bool {
         self.scrollback_cutoff().is_some()
+    }
+
+    /// 诊断当前终端为何未通过“空提示符”休眠检查，供手动休眠失败时输出日志定位。
+    pub fn sleep_block_reason(&self) -> Option<&'static str> {
+        self.prompt_cutoff().err()
     }
 
     /// Capture the most recent output, excluding the live prompt and transient
@@ -214,6 +236,32 @@ mod tests {
             .bounds_to_string(Point::new(Line(-2), Column(0)), Point::new(Line(-1), Column(27)));
         assert_eq!(history, "an older line\n中文 🙂");
         assert_ne!(resumed.grid[Line(-1)][Column(0)].fg, Cell::default().fg);
+    }
+
+    /// 休眠诊断必须和真实裁剪同步：`sleep_block_reason` 说没问题才能捕获快照，
+    /// 说有问题时原因要落到具体分支上——两份实现漂移时这条断言会先炸。
+    #[test]
+    fn sleep_block_reason_agrees_with_the_cutoff_it_reports_on() {
+        let mut term = Term::new(Config::default(), &TermSize::new(20, 4), VoidListener);
+        let mut parser = Processor::<StdSyncHandler>::default();
+        parser.advance(&mut term, b"older line\r\n");
+        term.nebula_add_prompt_mark();
+        parser.advance(&mut term, b"$ ");
+
+        // 还没收到 OSC 133;B：诊断给出可读原因，快照能力同步关闭。
+        assert_eq!(term.sleep_block_reason(), Some("missing_osc_133_b"));
+        assert!(!term.at_unedited_prompt());
+
+        term.nebula_mark_prompt_input();
+        assert_eq!(term.sleep_block_reason(), None);
+        assert!(term.at_unedited_prompt());
+        assert!(term.capture_scrollback(1024).is_some());
+
+        // 提示符后面出现了可见输入：两者必须一起拒绝。
+        parser.advance(&mut term, b"x");
+        assert_eq!(term.sleep_block_reason(), Some("cursor_not_at_prompt_start"));
+        assert!(!term.at_unedited_prompt());
+        assert!(term.capture_scrollback(1024).is_none());
     }
 
     fn two_saved_lines() -> Scrollback {

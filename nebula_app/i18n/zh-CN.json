@@ -1555,6 +1555,7 @@
     "restore_failed": "此 AI 对话未能恢复，原恢复记录已保留。可在标签菜单中重试恢复，或到历史会话中定位。",
     "restore_choose_codex": "保存的 Codex 对话已不可用。请在 Codex 的会话列表中选择要继续的对话。",
     "restore_ambiguous": "有多个原生会话文件匹配此对话，原恢复记录已保留。请在历史会话中选择准确的对话。",
+    "restored_history_notice": "── 以上为上次会话恢复的历史输出（下方为新终端） ──",
     "retry": "重试会话恢复"
   },
   "ssh.agent.unavailable": "未能在探测时限内访问系统 SSH Agent。",

@@ -30,9 +30,9 @@ function global:Start-PebrelPointerReadLine {
     $global:PebrelPointerArgument = $null
     if (Test-PebrelPointerBinding) {
         [Console]::Write("$([char]27)]1337;SetUserVar=pebrel_pointer_ready=$global:PebrelShellToken$([char]7)")
-        # The console host has already rendered the complete native prompt.
-        if (-not $DeferInputBoundary) { [Console]::Write("$([char]27)]133;B$([char]7)") }
     }
+    # 提示符结束边界（OSC 133;B）不应强绑定鼠标指针快捷键检测，避免键位不匹配时导致标签无法休眠。
+    if (-not $DeferInputBoundary) { [Console]::Write("$([char]27)]133;B$([char]7)") }
 }
 
 function global:ConvertTo-PebrelUtf16Offset {

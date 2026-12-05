@@ -165,6 +165,7 @@ impl WindowContext {
             launch: Some(Self::launch_session(&tab.launch)),
             layout: Some(Self::layout_session(&tab.layout, &pane_cwd, &pane_agent)),
             active_pane: leaves.iter().position(|id| *id == tab.active_pane).unwrap_or(0),
+            sleeping: false,
             sidebar_divider: false,
         }
     }

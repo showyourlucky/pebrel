@@ -39,6 +39,27 @@ pub(super) struct SleepingTab {
 }
 
 impl SleepingTab {
+    pub(super) fn restored(
+        title: impl Into<SharedString>,
+        cwd: PathBuf,
+        launch: LaunchSession,
+        grid: (u16, u16),
+        history: Option<Scrollback>,
+        pane_name: Option<String>,
+        cx: &mut Context<NebulaWorkspace>,
+    ) -> Self {
+        Self {
+            title: title.into(),
+            cwd,
+            focus: cx.focus_handle(),
+            launch,
+            grid,
+            history,
+            pane_name,
+            pane_name_history: Vec::new(),
+        }
+    }
+
     pub(super) fn history(&self) -> Option<&Scrollback> {
         self.history.as_ref().filter(|history| !history.is_empty())
     }
@@ -57,6 +78,7 @@ impl SleepingTab {
             color: meta.color,
             launch: Some(self.launch.clone()),
             active_pane: 0,
+            sleeping: true,
             sidebar_divider: meta.sidebar_divider,
         }
     }
@@ -129,13 +151,16 @@ impl NebulaWorkspace {
         let Some(view) = self.tabs[ix].focused_view().cloned() else { return };
         let Some(candidate) = view.read(cx).sleep_candidate() else {
             if manual {
+                let reason = view.read(cx).diagnose_sleep_block();
+                log::warn!("手动休眠标签被拒: {reason}");
+                crate::logging::debug_log(format!("手动休眠标签被拒: {reason}"));
                 self.sleep_warning(Message::TabSleepBusy, window, cx);
             }
             return;
         };
         self.tab_sleep.pending = Some(id.clone());
         let work = cx.background_executor().spawn(async move {
-            let history = candidate.capture();
+            let history = candidate.capture(manual);
             (candidate, history)
         });
         let view = view.downgrade();
@@ -234,6 +259,17 @@ impl NebulaWorkspace {
         let language = crate::gpui_shell::config::ui_language(cx);
         div()
             .track_focus(&saved.focus)
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                let mods = &event.keystroke.modifiers;
+                if !mods.control
+                    && !mods.alt
+                    && !mods.platform
+                    && !mods.function
+                    && matches!(event.keystroke.key.as_str(), "enter" | "space")
+                {
+                    this.wake_tab(this.active, window, cx);
+                }
+            }))
             .size_full()
             .flex()
             .flex_col()

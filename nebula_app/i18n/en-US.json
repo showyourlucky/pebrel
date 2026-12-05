@@ -1555,6 +1555,7 @@
     "restore_failed": "This AI conversation could not be restored. Its saved target is preserved. Use Retry recovery in the tab menu, or locate it in session history.",
     "restore_choose_codex": "The saved Codex conversation is unavailable. Choose a conversation in Codex to continue.",
     "restore_ambiguous": "More than one native session file matches this conversation. The saved target is preserved; choose the exact conversation from session history.",
+    "restored_history_notice": "── Restored history from previous session (new shell below) ──",
     "retry": "Retry session recovery"
   },
   "ssh.agent.unavailable": "No system SSH agent was available within the discovery timeout.",

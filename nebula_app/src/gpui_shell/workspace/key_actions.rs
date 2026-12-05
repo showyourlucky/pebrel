@@ -47,8 +47,9 @@ impl NebulaWorkspace {
         if ix >= self.tabs.len() {
             return;
         }
+        // 切换标签时不自动唤醒已休眠标签，避免路过切换时误拉起 Shell 进程；
+        // 由用户在休眠占位页点击「唤醒」、按 Enter/Space 或通过右键菜单显式唤醒。
         self.select_tab_without_waking(ix, window, cx);
-        self.wake_tab(ix, window, cx);
     }
 
     pub(super) fn select_tab_without_waking(
